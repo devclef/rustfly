@@ -1,0 +1,50 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+metadata:
+  name: firefly-reporting
+  namespace: firefly-reporting
+
+resources:
+- namespace.yaml
+- configmap.yaml
+- secrets.yaml
+- rbac.yaml
+- redis-deployment.yaml
+- backend-deployment.yaml
+- frontend-deployment.yaml
+- ingress.yaml
+- hpa.yaml
+- network-policy.yaml
+
+images:
+- name: firefly-reporting/backend
+  newTag: latest
+- name: firefly-reporting/frontend
+  newTag: latest
+
+commonLabels:
+  app.kubernetes.io/name: firefly-reporting
+  app.kubernetes.io/managed-by: kustomize
+
+patchesStrategicMerge:
+- |-
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: backend
+    namespace: firefly-reporting
+  spec:
+    template:
+      spec:
+        serviceAccountName: firefly-reporting-sa
+- |-
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: frontend
+    namespace: firefly-reporting
+  spec:
+    template:
+      spec:
+        serviceAccountName: firefly-reporting-sa

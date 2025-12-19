@@ -1,0 +1,17 @@
+apiVersion: v2
+name: firefly-reporting
+description: A Helm chart for Firefly III Reporting Application
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - firefly
+  - reporting
+  - finance
+  - dashboard
+home: https://github.com/your-org/firefly-reporting
+sources:
+  - https://github.com/your-org/firefly-reporting
+maintainers:
+  - name: Firefly Reporting Team
+    email: team@example.com

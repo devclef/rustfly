@@ -18,7 +18,8 @@ use tower_http::{
 };
 use tracing::info;
 
-use crate::get_health_status;
+use crate::{get_health_status, MetricsCollector, metrics_middleware, correlation_id_middleware, security_headers_middleware, input_validation_middleware, rate_limit_middleware, request_size_limit_middleware};
+use crate::middleware::MiddlewareRateLimiter;
 
 // Helper functions for parameter validation
 
@@ -94,6 +95,8 @@ pub struct AppState {
     // This will be expanded in subsequent tasks with actual service instances
     pub cache_available: bool,
     pub data_source_available: bool,
+    pub metrics: MetricsCollector,
+    pub rate_limiter: MiddlewareRateLimiter,
 }
 
 impl AppState {
@@ -110,7 +113,61 @@ impl AppState {
         Ok(AppState {
             cache_available,
             data_source_available,
+            metrics: MetricsCollector::new(),
+            rate_limiter: MiddlewareRateLimiter::new(100, 60), // 100 requests per minute
         })
+    }
+}
+
+/// Create CORS layer with environment-appropriate settings
+fn create_cors_layer() -> anyhow::Result<CorsLayer> {
+    let cors = CorsLayer::new();
+    
+    if cfg!(debug_assertions) {
+        // Development: Allow localhost origins
+        Ok(cors
+            .allow_origin("http://localhost:3000".parse::<HeaderValue>()?)
+            .allow_origin("http://localhost:5173".parse::<HeaderValue>()?) // Vite dev server
+            .allow_origin("https://localhost:3000".parse::<HeaderValue>()?)
+            .allow_origin("https://localhost:5173".parse::<HeaderValue>()?)
+            .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS])
+            .allow_headers([
+                axum::http::header::CONTENT_TYPE,
+                axum::http::header::AUTHORIZATION,
+                axum::http::header::ACCEPT,
+                "x-requested-with".parse()?,
+                "x-session-id".parse()?,
+                "x-correlation-id".parse()?,
+            ])
+            .allow_credentials(true)
+            .max_age(Duration::from_secs(3600)))
+    } else {
+        // Production: More restrictive CORS
+        let allowed_origins = std::env::var("CORS_ALLOWED_ORIGINS")
+            .unwrap_or_else(|_| "https://firefly-reporting.example.com".to_string());
+        
+        let mut cors_layer = cors
+            .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS])
+            .allow_headers([
+                axum::http::header::CONTENT_TYPE,
+                axum::http::header::AUTHORIZATION,
+                axum::http::header::ACCEPT,
+                "x-requested-with".parse()?,
+                "x-session-id".parse()?,
+                "x-correlation-id".parse()?,
+            ])
+            .allow_credentials(true)
+            .max_age(Duration::from_secs(86400)); // 24 hours in production
+        
+        // Parse and add allowed origins
+        for origin in allowed_origins.split(',') {
+            let origin = origin.trim();
+            if !origin.is_empty() {
+                cors_layer = cors_layer.allow_origin(origin.parse::<HeaderValue>()?);
+            }
+        }
+        
+        Ok(cors_layer)
     }
 }
 
@@ -140,25 +197,21 @@ pub async fn create_app() -> anyhow::Result<Router> {
         // API routes will be added in subsequent tasks
         .nest("/api", api_routes())
         
-        // Add middleware layers
+        // Add middleware layers (order matters - applied in reverse order)
+        // Security middleware
+        .layer(axum::middleware::from_fn(request_size_limit_middleware))
+        .layer(axum::middleware::from_fn_with_state(state.rate_limiter.clone(), rate_limit_middleware))
+        .layer(axum::middleware::from_fn(input_validation_middleware))
+        .layer(axum::middleware::from_fn(security_headers_middleware))
+        // Then observability middleware
+        .layer(axum::middleware::from_fn_with_state(state.clone(), metrics_middleware))
+        .layer(axum::middleware::from_fn(correlation_id_middleware))
         // Request timeout
         .layer(TimeoutLayer::new(Duration::from_secs(30)))
         // Request tracing
         .layer(TraceLayer::new_for_http())
-        // CORS configuration
-        .layer(
-            CorsLayer::new()
-                .allow_origin("http://localhost:3000".parse::<HeaderValue>()?)
-                .allow_origin("http://localhost:5173".parse::<HeaderValue>()?) // Vite dev server
-                .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
-                .allow_headers([
-                    axum::http::header::CONTENT_TYPE,
-                    axum::http::header::AUTHORIZATION,
-                    axum::http::header::ACCEPT,
-                ])
-                .allow_credentials(true)
-                .max_age(Duration::from_secs(3600)),
-        )
+        // CORS configuration - more restrictive in production
+        .layer(create_cors_layer()?)
         // Security headers
         .layer(SetResponseHeaderLayer::overriding(
             axum::http::header::X_CONTENT_TYPE_OPTIONS,
@@ -312,37 +365,16 @@ async fn readiness_check(State(state): State<AppState>) -> Result<Json<Value>, S
 }
 
 /// Prometheus metrics endpoint
-async fn metrics(State(state): State<AppState>) -> Json<Value> {
-    // Basic metrics - in a real implementation, this would use a proper metrics library like prometheus
-    let uptime_seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-
-    Json(json!({
-        "# HELP firefly_reporting_info Application information": "",
-        "# TYPE firefly_reporting_info gauge": "",
-        "firefly_reporting_info{version=\"0.1.0\",build=\"dev\"} 1": "",
-        
-        "# HELP firefly_reporting_uptime_seconds Application uptime in seconds": "",
-        "# TYPE firefly_reporting_uptime_seconds counter": "",
-        format!("firefly_reporting_uptime_seconds {}", uptime_seconds): "",
-        
-        "# HELP firefly_reporting_cache_status Cache availability status": "",
-        "# TYPE firefly_reporting_cache_status gauge": "",
-        format!("firefly_reporting_cache_status {}", if state.cache_available { 1 } else { 0 }): "",
-        
-        "# HELP firefly_reporting_data_source_status Data source availability status": "",
-        "# TYPE firefly_reporting_data_source_status gauge": "",
-        format!("firefly_reporting_data_source_status {}", if state.data_source_available { 1 } else { 0 }): "",
-        
-        "# HELP firefly_reporting_http_requests_total Total HTTP requests": "",
-        "# TYPE firefly_reporting_http_requests_total counter": "",
-        "firefly_reporting_http_requests_total{method=\"GET\",endpoint=\"/health\"} 0": "",
-        "firefly_reporting_http_requests_total{method=\"GET\",endpoint=\"/api/reports/networth\"} 0": "",
-        
-        "timestamp": chrono::Utc::now().to_rfc3339()
-    }))
+async fn metrics(State(state): State<AppState>) -> impl axum::response::IntoResponse {
+    let metrics_text = state.metrics.generate_prometheus_metrics(
+        state.cache_available,
+        state.data_source_available,
+    );
+    
+    (
+        [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
+        metrics_text,
+    )
 }
 
 /// API status endpoint

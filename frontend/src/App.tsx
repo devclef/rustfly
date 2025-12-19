@@ -1,29 +1,25 @@
-import { BrowserRouter as Router, Routes, Route } from 'react-router-dom'
-import Dashboard from './components/Dashboard'
-import './App.css'
+import { BrowserRouter as Router, Routes, Route } from 'react-router-dom';
+import Layout from '@/components/Layout/Layout';
+import Dashboard from '@/pages/Dashboard';
+import NetWorth from '@/pages/NetWorth';
+import Reports from '@/pages/Reports';
+import Accounts from '@/pages/Accounts';
+import Settings from '@/pages/Settings';
 
 function App() {
   return (
     <Router>
-      <div className="min-h-screen bg-gray-50">
-        <header className="bg-white shadow-sm border-b">
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-            <div className="flex justify-between items-center py-6">
-              <h1 className="text-3xl font-bold text-gray-900">
-                Firefly III Reporting
-              </h1>
-            </div>
-          </div>
-        </header>
-        
-        <main className="max-w-7xl mx-auto py-6 sm:px-6 lg:px-8">
-          <Routes>
-            <Route path="/" element={<Dashboard />} />
-          </Routes>
-        </main>
-      </div>
+      <Routes>
+        <Route path="/" element={<Layout />}>
+          <Route index element={<Dashboard />} />
+          <Route path="net-worth" element={<NetWorth />} />
+          <Route path="reports" element={<Reports />} />
+          <Route path="accounts" element={<Accounts />} />
+          <Route path="settings" element={<Settings />} />
+        </Route>
+      </Routes>
     </Router>
-  )
+  );
 }
 
-export default App
+export default App;

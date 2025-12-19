@@ -34,6 +34,13 @@ ring = { workspace = true }
 shared = { path = "../shared" }
 rust_decimal_macros = { workspace = true }
 
+# Security dependencies
+regex = "1.10"
+once_cell = "1.19"
+
+# TLS dependencies (simplified for now)
+rcgen = "0.12"
+
 [dev-dependencies]
 quickcheck = { workspace = true }
 quickcheck_macros = { workspace = true }

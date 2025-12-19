@@ -1,0 +1,56 @@
+groups:
+  - name: firefly-reporting.rules
+    rules:
+      - alert: HighErrorRate
+        expr: rate(firefly_reporting_http_requests_error[5m]) > 0.1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: High error rate detected
+          description: "Error rate is {{ $value }} errors per second"
+
+      - alert: ServiceDown
+        expr: up{job="firefly-reporting-backend"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Firefly Reporting Backend is down
+          description: "Firefly Reporting Backend has been down for more than 1 minute"
+
+      - alert: CacheUnavailable
+        expr: firefly_reporting_cache_status == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Cache is unavailable
+          description: "Redis cache has been unavailable for more than 5 minutes"
+
+      - alert: DataSourceUnavailable
+        expr: firefly_reporting_data_source_status == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: Data source is unavailable
+          description: "Data source has been unavailable for more than 5 minutes"
+
+      - alert: HighMemoryUsage
+        expr: (container_memory_usage_bytes{name="firefly-reporting-backend"} / container_spec_memory_limit_bytes{name="firefly-reporting-backend"}) > 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: High memory usage
+          description: "Memory usage is above 80% for more than 5 minutes"
+
+      - alert: HighCPUUsage
+        expr: rate(container_cpu_usage_seconds_total{name="firefly-reporting-backend"}[5m]) > 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: High CPU usage
+          description: "CPU usage is above 80% for more than 5 minutes"

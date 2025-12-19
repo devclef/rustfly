@@ -1,22 +1,35 @@
 # Multi-stage build for Rust backend
 FROM rust as builder
 
-# Install system dependencies
+# Install system dependencies for building
 RUN apt-get update && apt-get install -y \
     pkg-config \
     libssl-dev \
+    build-essential \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-# Copy manifests
+# Copy manifests first for better caching
 COPY Cargo.toml Cargo.lock ./
 COPY backend/Cargo.toml ./backend/
 COPY shared/Cargo.toml ./shared/
 
-# Copy source code
+# Create dummy source files to cache dependencies
+RUN mkdir -p backend/src shared/src && \
+    echo "fn main() {}" > backend/src/main.rs && \
+    echo "// dummy" > shared/src/lib.rs
+
+# Build dependencies (this layer will be cached)
+RUN cargo build --release --bin firefly-reporting-backend
+RUN rm -rf backend/src shared/src
+
+# Copy actual source code
 COPY backend/src ./backend/src
 COPY shared/src ./shared/src
+
+# Touch main.rs to ensure it's rebuilt
+RUN touch backend/src/main.rs
 
 # Build for release
 RUN cargo build --release --bin firefly-reporting-backend
@@ -24,29 +37,38 @@ RUN cargo build --release --bin firefly-reporting-backend
 # Runtime stage
 FROM debian:bookworm-slim
 
-# Install runtime dependencies
+# Install runtime dependencies including curl for health checks
 RUN apt-get update && apt-get install -y \
     ca-certificates \
     libssl3 \
-    && rm -rf /var/lib/apt/lists/*
+    curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && apt-get clean
 
 # Create app user
-RUN useradd -r -s /bin/false appuser
+RUN useradd -r -s /bin/false -u 1001 appuser
 
 WORKDIR /app
 
 # Copy the binary from builder stage
 COPY --from=builder /app/target/release/firefly-reporting-backend /usr/local/bin/firefly-reporting-backend
 
-# Change ownership
-RUN chown appuser:appuser /usr/local/bin/firefly-reporting-backend
+# Change ownership and make executable
+RUN chown appuser:appuser /usr/local/bin/firefly-reporting-backend && \
+    chmod +x /usr/local/bin/firefly-reporting-backend
 
+# Switch to non-root user
 USER appuser
 
 EXPOSE 8080
 
-# Health check
-HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD curl -f http://localhost:8080/health || exit 1
+# Health check with proper timeout and retries
+HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
+    CMD curl -f http://localhost:8080/health/live || exit 1
+
+# Add labels for better container management
+LABEL maintainer="firefly-reporting-team" \
+      version="0.1.0" \
+      description="Firefly III Reporting Backend Service"
 
 CMD ["firefly-reporting-backend"]
