@@ -8,6 +8,7 @@ services:
     environment:
       - RUST_LOG=${RUST_LOG:-info}
       - REDIS_URL=${REDIS_URL:-redis://redis:6379}
+      - DATABASE_URL=${DATABASE_URL:-}
       - API_URL=${API_URL:-}
       - API_TOKEN=${API_TOKEN:-}
       - SERVER_HOST=0.0.0.0

@@ -13,7 +13,7 @@ tower = { version = "0.4", features = ["util"] }
 tower-http = { version = "0.5", features = ["cors", "trace", "timeout", "compression-gzip", "set-header", "fs"] }
 
 # Database and caching
-sqlx = { version = "0.7", features = ["runtime-tokio-rustls", "postgres", "mysql", "chrono", "uuid", "json"] }
+sqlx = { version = "0.7", features = ["runtime-tokio-rustls", "postgres", "mysql", "any", "chrono", "uuid", "json"] }
 redis = { version = "0.24", features = ["tokio-comp"] }
 
 # Serialization and data handling

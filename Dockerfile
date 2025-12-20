@@ -54,10 +54,13 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/* \
     && apt-get clean
 
-# Create app user
-RUN useradd -r -s /bin/false -u 1001 appuser
+# Create app user and home directory
+RUN useradd -m -r -s /bin/false -u 1001 appuser
 
 WORKDIR /app
+
+# Create config directory
+RUN mkdir -p /app/config && chown appuser:appuser /app/config
 
 # Copy the binary from backend-builder
 COPY --from=backend-builder /app/target/release/firefly-reporting-backend /usr/local/bin/firefly-reporting-backend
@@ -69,6 +72,10 @@ COPY --from=frontend-builder /app/dist ./frontend/dist
 RUN chown -R appuser:appuser /app && \
     chown appuser:appuser /usr/local/bin/firefly-reporting-backend && \
     chmod +x /usr/local/bin/firefly-reporting-backend
+
+# Set environment variables for configuration
+ENV FIREFLY_REPORTING_CONFIG_PATH=/app/config/config.json \
+    FIREFLY_REPORTING_PREFERENCES_PATH=/app/config/preferences.json
 
 # Switch to non-root user
 USER appuser

@@ -9,7 +9,8 @@ use tower_http::services::ServeDir;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
-use tower::ServiceBuilder;
+use std::sync::Arc;
+use std::collections::HashMap;
 use tower_http::{
     cors::CorsLayer,
     trace::TraceLayer,
@@ -17,16 +18,22 @@ use tower_http::{
 
     set_header::SetResponseHeaderLayer,
 };
-use tracing::info;
+use tracing::{info, error, warn};
+use chrono::NaiveDate;
+use rust_decimal::Decimal;
+use shared::Account;
 
 use crate::{get_health_status, MetricsCollector, metrics_middleware, correlation_id_middleware, security_headers_middleware, input_validation_middleware, rate_limit_middleware, request_size_limit_middleware};
 use crate::middleware::MiddlewareRateLimiter;
+use crate::config::service::ConfigService;
+use crate::data_source::{DataSource, ApiDataSource, DatabaseDataSource, FallbackDataSource, DataSourceConfig};
+use crate::api::client::{FireflyApiClient, FireflyApiConfig};
+use crate::api::auth::ApiAuth;
+use crate::api::RetryConfig;
+use crate::database::{DatabasePool, DatabaseConfig as DbConnConfig};
+use crate::cache::{CacheManager, RedisCacheConfig, CacheManagerConfig};
 
 // Helper functions for parameter validation
-
-fn validate_date_format(date_str: &str) -> bool {
-    chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d").is_ok()
-}
 
 fn validate_currency_code(currency: &str) -> bool {
     currency.len() == 3 && currency.chars().all(|c| c.is_ascii_alphabetic())
@@ -99,30 +106,97 @@ pub struct ApiResponse<T> {
 /// Application state shared across all handlers
 #[derive(Clone)]
 pub struct AppState {
-    // For now, we'll use simple flags to track service availability
-    // This will be expanded in subsequent tasks with actual service instances
-    pub cache_available: bool,
-    pub data_source_available: bool,
+    pub config_service: ConfigService,
+    pub data_source: Arc<dyn DataSource>,
+    pub cache_manager: Arc<CacheManager>,
     pub metrics: MetricsCollector,
     pub rate_limiter: MiddlewareRateLimiter,
 }
 
 impl AppState {
     pub async fn new() -> anyhow::Result<Self> {
-        // For now, we'll just track availability without actual connections
-        // This will be properly implemented in subsequent tasks
-        let cache_available = false; // Will be true when Redis is properly configured
-        let data_source_available = false; // Will be true when data sources are configured
+        info!("Initializing application state...");
 
-        info!("Application state initialized");
-        info!("Cache available: {}", cache_available);
-        info!("Data source available: {}", data_source_available);
+        // 1. Initialize Configuration Service
+        let config_service = ConfigService::new().await?;
+        let config_manager = config_service.config_manager().await;
+        let app_config = config_manager.get_config().clone();
+        drop(config_manager); // Release the lock
+
+        // 2. Initialize Cache Manager
+        let redis_config = RedisCacheConfig {
+            url: app_config.cache.url.clone(),
+            ..Default::default()
+        };
+        let cache_config = CacheManagerConfig {
+            enable_cache: app_config.cache.enabled,
+            account_data_ttl: Duration::from_secs(app_config.cache.default_ttl),
+            ..Default::default()
+        };
+
+        let cache_manager = Arc::new(CacheManager::new_with_redis(redis_config, cache_config)?);
+
+        // 3. Initialize Data Sources
+        let ds_config = DataSourceConfig {
+            enable_caching: app_config.cache.enabled,
+            cache_ttl_seconds: app_config.cache.default_ttl,
+            ..Default::default()
+        };
+
+        // API Data Source
+        let api_auth = ApiAuth::new(
+            app_config.api.token.clone().unwrap_or_default(),
+            app_config.api.base_url.clone().unwrap_or_default(),
+        );
+        let firefly_api_config = FireflyApiConfig {
+            auth: api_auth,
+            retry_config: RetryConfig::default(),
+            rate_limit_per_minute: 60,
+            timeout_seconds: app_config.api.timeout,
+        };
+        let _api_client = FireflyApiClient::new(firefly_api_config.clone())?;
+        let api_source = Arc::new(ApiDataSource::new(firefly_api_config, ds_config.clone())?);
+
+        // Database Data Source
+        let db_conn_config = DbConnConfig {
+            url: app_config.database.url.clone().unwrap_or_default(),
+            max_connections: app_config.database.max_connections,
+            connect_timeout: Duration::from_secs(app_config.database.connection_timeout),
+            ..Default::default()
+        };
+
+        // We try to initialize the DB pool, but it might fail if URL is invalid/empty
+        let db_source: Arc<dyn DataSource> = if !db_conn_config.url.is_empty() {
+            match DatabasePool::new(db_conn_config).await {
+                Ok(pool) => Arc::new(DatabaseDataSource::new(pool, ds_config.clone())),
+                Err(e) => {
+                    warn!("Failed to initialize database pool: {}. Using API only.", e);
+                    api_source.clone()
+                }
+            }
+        } else {
+            api_source.clone()
+        };
+
+        // 4. Create Fallback Data Source
+        // If preferred is database, use db -> api fallback. Otherwise api -> db fallback.
+        let primary_source: Arc<dyn DataSource> = if app_config.database.enabled && !app_config.database.url.as_ref().map_or(true, |u| u.is_empty()) {
+            Arc::new(FallbackDataSource::new(db_source.clone(), api_source.clone(), ds_config))
+        } else {
+            api_source
+        };
+
+        info!("Application services initialized");
+        info!("Cache enabled: {}", app_config.cache.enabled);
+        info!("API configured: {}", app_config.api.base_url.is_some() && app_config.api.token.is_some());
+        info!("Database configured: {}", app_config.database.url.is_some());
 
         Ok(AppState {
-            cache_available,
-            data_source_available,
+            config_service,
+            data_source: primary_source,
+            cache_manager,
             metrics: MetricsCollector::new(),
-            rate_limiter: MiddlewareRateLimiter::new(1000, 60), // 1000 requests per minute in dev
+            rate_limiter: MiddlewareRateLimiter::new(1000, 60),
         })
     }
 }
@@ -310,33 +384,30 @@ async fn liveness_check() -> Result<Json<Value>, StatusCode> {
 /// Kubernetes readiness probe endpoint
 async fn readiness_check(State(state): State<AppState>) -> Result<Json<Value>, StatusCode> {
     // Check if we can connect to dependencies
-    let _ready = true;
     let mut checks = Vec::new();
 
     // Check cache availability
+    let cache_status = state.cache_manager.test_connection().await;
     let cache_check = json!({
         "name": "cache",
-        "status": if state.cache_available { "healthy" } else { "not_configured" },
-        "message": if state.cache_available {
-            "Cache is available and responding"
-        } else {
-            "Cache not yet configured - will use in-memory fallback"
-        },
-        "required": false, // Cache is not required for basic functionality
+        "status": if cache_status.is_ok() { "healthy" } else { "unhealthy" },
+        "message": if let Err(e) = cache_status { e.to_string() } else { "Cache is available and responding".to_string() },
+        "required": false,
         "last_check": chrono::Utc::now().to_rfc3339()
     });
     checks.push(cache_check);
 
     // Check data source availability
+    let ds_available = state.data_source.is_available().await;
     let data_source_check = json!({
         "name": "data_source",
-        "status": if state.data_source_available { "healthy" } else { "not_configured" },
-        "message": if state.data_source_available {
+        "status": if ds_available { "healthy" } else { "unhealthy" },
+        "message": if ds_available {
             "Data source is available and responding"
         } else {
-            "Data source not yet configured - reports will return placeholder data"
+            "Data source not responding or not configured"
         },
-        "required": false, // Data source is not required for API server to be ready
+        "required": true,
         "last_check": chrono::Utc::now().to_rfc3339()
     });
     checks.push(data_source_check);
@@ -351,15 +422,14 @@ async fn readiness_check(State(state): State<AppState>) -> Result<Json<Value>, S
     });
     checks.push(api_check);
 
-    // For now, we consider the service ready even if cache/data source aren't configured
-    // This allows the API server to start up and be ready for configuration
+    let all_ready = ds_available;
+
     let response = json!({
-        "status": "ready",
+        "status": if all_ready { "ready" } else { "not_ready" },
         "timestamp": chrono::Utc::now().to_rfc3339(),
         "checks": checks,
-        "message": "API server is ready to accept requests",
-        "ready_for_traffic": true,
-        "configuration_required": !state.cache_available || !state.data_source_available
+        "message": if all_ready { "API server is ready" } else { "API server is not fully ready" },
+        "ready_for_traffic": all_ready,
     });
 
     Ok(Json(response))
@@ -367,9 +437,12 @@ async fn readiness_check(State(state): State<AppState>) -> Result<Json<Value>, S
 
 /// Prometheus metrics endpoint
 async fn metrics(State(state): State<AppState>) -> impl axum::response::IntoResponse {
+    let cache_status = state.cache_manager.test_connection().await.is_ok();
+    let ds_status = state.data_source.is_available().await;
+
     let metrics_text = state.metrics.generate_prometheus_metrics(
-        state.cache_available,
-        state.data_source_available,
+        cache_status,
+        ds_status,
     );
 
     (
@@ -411,71 +484,80 @@ async fn api_status() -> Json<ApiResponse<Value>> {
 /// - currency: 3-letter currency code (default: USD)
 /// - granularity: Data point granularity (daily, weekly, monthly)
 async fn get_networth_report(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Query(params): Query<NetWorthQuery>,
 ) -> Result<Json<ApiResponse<Value>>, StatusCode> {
     // Validate query parameters
-    if let Some(ref start_date) = params.base.start_date {
-        if !validate_date_format(start_date) {
-            return Err(StatusCode::BAD_REQUEST);
-        }
+    let start_date = if let Some(ref d) = params.base.start_date {
+        NaiveDate::parse_from_str(d, "%Y-%m-%d").map_err(|_| StatusCode::BAD_REQUEST)?
+    } else {
+        chrono::Utc::now().date_naive() - chrono::Duration::days(365)
+    };
+
+    let end_date = if let Some(ref d) = params.base.end_date {
+        NaiveDate::parse_from_str(d, "%Y-%m-%d").map_err(|_| StatusCode::BAD_REQUEST)?
+    } else {
+        chrono::Utc::now().date_naive()
+    };
+
+    let currency = params.base.currency.unwrap_or_else(|| "USD".to_string());
+
+    let account_ids = if let Some(ref ids_str) = params.base.account_ids {
+        parse_account_ids(ids_str).map_err(|_| StatusCode::BAD_REQUEST)?
+    } else {
+        Vec::new()
+    };
+
+    state.metrics.increment_report_generation();
+
+    // Use placeholder if no accounts selected or not configured
+    if account_ids.is_empty() {
+        return Ok(Json(ApiResponse {
+            success: true,
+            message: Some("Please select accounts for the report".to_string()),
+            data: json!({
+                "report_type": "networth",
+                "request_parameters": {
+                    "start_date": start_date,
+                    "end_date": end_date,
+                    "account_ids": account_ids,
+                    "currency": currency,
+                },
+                "data_points": []
+            }),
+        }));
     }
 
-    if let Some(ref end_date) = params.base.end_date {
-        if !validate_date_format(end_date) {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-    }
+    // Attempt to get real data points (simplified for now)
+    let mut data_points = Vec::new();
+    let balances = state.data_source.get_account_balances_at_date(&account_ids, end_date).await
+        .map_err(|e| {
+            error!("Failed to fetch balances: {}", e);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
 
-    if let Some(ref currency) = params.base.currency {
-        if !validate_currency_code(currency) {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-    }
+    let total_value: Decimal = balances.iter().map(|(_, b)| b).sum();
+    let account_breakdown: HashMap<i64, Decimal> = balances.into_iter().collect();
 
-    if let Some(ref account_ids_str) = params.base.account_ids {
-        if parse_account_ids(account_ids_str).is_err() {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-    }
+    data_points.push(json!({
+        "date": end_date.to_string(),
+        "value": total_value,
+        "account_breakdown": account_breakdown,
+        "currency_code": currency
+    }));
 
-    // For now, return a placeholder response that acknowledges the query parameters
-    // This will be implemented with actual data source integration in future tasks
     Ok(Json(ApiResponse {
         success: true,
-        message: Some("Net worth report generation will be implemented when data sources are configured".to_string()),
+        message: Some("Net worth report generated".to_string()),
         data: json!({
             "report_type": "networth",
             "request_parameters": {
-                "start_date": params.base.start_date,
-                "end_date": params.base.end_date,
-                "account_ids": params.base.account_ids,
-                "currency": params.base.currency.unwrap_or_else(|| "USD".to_string()),
-                "granularity": params.granularity.unwrap_or_else(|| "monthly".to_string())
+                "start_date": start_date,
+                "end_date": end_date,
+                "account_ids": account_ids,
+                "currency": currency,
             },
-            "placeholder_data": {
-                "currency": "USD",
-                "data_points": [
-                    {
-                        "date": "2024-01-01",
-                        "value": 10000.00,
-                        "account_breakdown": {
-                            "1": 5000.00,
-                            "2": 3000.00,
-                            "3": 2000.00
-                        }
-                    },
-                    {
-                        "date": "2024-02-01",
-                        "value": 10500.00,
-                        "account_breakdown": {
-                            "1": 5200.00,
-                            "2": 3100.00,
-                            "3": 2200.00
-                        }
-                    }
-                ]
-            }
+            "data_points": data_points
         }),
     }))
 }
@@ -490,45 +572,61 @@ async fn get_networth_report(
 /// - period: Aggregation period (daily, weekly, monthly, yearly)
 /// - include_trends: Include trend analysis (default: true)
 async fn get_income_expenses_report(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Query(params): Query<IncomeExpensesQuery>,
 ) -> Result<Json<ApiResponse<Value>>, StatusCode> {
+    let start_date = if let Some(ref d) = params.base.start_date {
+        NaiveDate::parse_from_str(d, "%Y-%m-%d").map_err(|_| StatusCode::BAD_REQUEST)?
+    } else {
+        chrono::Utc::now().date_naive() - chrono::Duration::days(30)
+    };
+
+    let end_date = if let Some(ref d) = params.base.end_date {
+        NaiveDate::parse_from_str(d, "%Y-%m-%d").map_err(|_| StatusCode::BAD_REQUEST)?
+    } else {
+        chrono::Utc::now().date_naive()
+    };
+
+    let account_ids = if let Some(ref ids_str) = params.base.account_ids {
+        parse_account_ids(ids_str).map_err(|_| StatusCode::BAD_REQUEST)?
+    } else {
+        Vec::new()
+    };
+
+    if account_ids.is_empty() {
+        return Ok(Json(ApiResponse {
+            success: true,
+            message: Some("Please select accounts".to_string()),
+            data: json!({ "income": [], "expenses": [] }),
+        }));
+    }
+
+    let transactions = state.data_source.get_transactions(&account_ids, start_date, end_date).await
+        .map_err(|e| {
+            error!("Failed to fetch transactions: {}", e);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+
+    // Basic aggregation
+    let mut income = 0.0;
+    let mut expenses = 0.0;
+
+    for tx in transactions {
+        let amount: f64 = tx.amount.try_into().unwrap_or(0.0);
+        if amount > 0.0 {
+            income += amount;
+        } else {
+            expenses += amount.abs();
+        }
+    }
+
     Ok(Json(ApiResponse {
         success: true,
-        message: Some("Income vs expenses report generation will be implemented when data sources are configured".to_string()),
+        message: Some("Income/Expenses report generated".to_string()),
         data: json!({
-            "report_type": "income_expenses",
-            "request_parameters": {
-                "start_date": params.base.start_date,
-                "end_date": params.base.end_date,
-                "account_ids": params.base.account_ids,
-                "currency": params.base.currency.unwrap_or_else(|| "USD".to_string()),
-                "period": params.period.unwrap_or_else(|| "monthly".to_string()),
-                "include_trends": params.include_trends.unwrap_or(true)
-            },
-            "placeholder_data": {
-                "currency": "USD",
-                "period": "monthly",
-                "data_points": [
-                    {
-                        "date": "2024-01-01",
-                        "income": 5000.00,
-                        "expenses": 3500.00,
-                        "net": 1500.00
-                    },
-                    {
-                        "date": "2024-02-01",
-                        "income": 5200.00,
-                        "expenses": 3600.00,
-                        "net": 1600.00
-                    }
-                ],
-                "trend_analysis": {
-                    "income_trend": "increasing",
-                    "expense_trend": "stable",
-                    "net_trend": "increasing"
-                }
-            }
+            "income": [{"date": end_date.to_string(), "amount": income}],
+            "expenses": [{"date": end_date.to_string(), "amount": expenses}],
+            "net": income - expenses
         }),
     }))
 }
@@ -543,54 +641,68 @@ async fn get_income_expenses_report(
 /// - breakdown_type: Type of breakdown (expenses, income, both)
 /// - min_amount: Minimum amount threshold for categories
 async fn get_categories_report(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Query(params): Query<CategoriesQuery>,
 ) -> Result<Json<ApiResponse<Value>>, StatusCode> {
+    let start_date = if let Some(ref d) = params.base.start_date {
+        NaiveDate::parse_from_str(d, "%Y-%m-%d").map_err(|_| StatusCode::BAD_REQUEST)?
+    } else {
+        chrono::Utc::now().date_naive() - chrono::Duration::days(30)
+    };
+
+    let end_date = if let Some(ref d) = params.base.end_date {
+        NaiveDate::parse_from_str(d, "%Y-%m-%d").map_err(|_| StatusCode::BAD_REQUEST)?
+    } else {
+        chrono::Utc::now().date_naive()
+    };
+
+    let account_ids = if let Some(ref ids_str) = params.base.account_ids {
+        parse_account_ids(ids_str).map_err(|_| StatusCode::BAD_REQUEST)?
+    } else {
+        Vec::new()
+    };
+
+    if account_ids.is_empty() {
+        return Ok(Json(ApiResponse {
+            success: true,
+            message: Some("Please select accounts".to_string()),
+            data: json!({ "categories": [] }),
+        }));
+    }
+
+    let transactions = state.data_source.get_transactions(&account_ids, start_date, end_date).await
+        .map_err(|e| {
+            error!("Failed to fetch transactions: {}", e);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+
+    // Basic category aggregation
+    let mut categories: HashMap<String, f64> = HashMap::new();
+    let mut total = 0.0;
+
+    for tx in transactions {
+        let amount: f64 = tx.amount.try_into().unwrap_or(0.0);
+        if amount < 0.0 {
+            let cat = tx.category.unwrap_or_else(|| "Uncategorized".to_string());
+            *categories.entry(cat).or_insert(0.0) += amount.abs();
+            total += amount.abs();
+        }
+    }
+
+    let category_data: Vec<Value> = categories.into_iter().map(|(name, amount)| {
+        json!({
+            "name": name,
+            "amount": amount,
+            "percentage": if total > 0.0 { (amount / total) * 100.0 } else { 0.0 }
+        })
+    }).collect();
+
     Ok(Json(ApiResponse {
         success: true,
-        message: Some("Category breakdown report generation will be implemented when data sources are configured".to_string()),
+        message: Some("Categories report generated".to_string()),
         data: json!({
-            "report_type": "categories",
-            "request_parameters": {
-                "start_date": params.base.start_date,
-                "end_date": params.base.end_date,
-                "account_ids": params.base.account_ids,
-                "currency": params.base.currency.unwrap_or_else(|| "USD".to_string()),
-                "breakdown_type": params.breakdown_type.unwrap_or_else(|| "expenses".to_string()),
-                "min_amount": params.min_amount.unwrap_or(0.0)
-            },
-            "placeholder_data": {
-                "currency": "USD",
-                "breakdown_type": "expenses",
-                "categories": [
-                    {
-                        "name": "Food & Dining",
-                        "amount": 800.00,
-                        "percentage": 22.86,
-                        "transaction_count": 45
-                    },
-                    {
-                        "name": "Transportation",
-                        "amount": 600.00,
-                        "percentage": 17.14,
-                        "transaction_count": 12
-                    },
-                    {
-                        "name": "Shopping",
-                        "amount": 500.00,
-                        "percentage": 14.29,
-                        "transaction_count": 23
-                    },
-                    {
-                        "name": "Utilities",
-                        "amount": 400.00,
-                        "percentage": 11.43,
-                        "transaction_count": 8
-                    }
-                ],
-                "total_amount": 3500.00,
-                "total_transactions": 88
-            }
+            "categories": category_data,
+            "total_amount": total
         }),
     }))
 }
@@ -604,68 +716,56 @@ async fn get_categories_report(
 /// - currency: 3-letter currency code (default: USD)
 /// - include_changes: Include balance change analysis (default: true)
 async fn get_balance_history_report(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Query(params): Query<BalanceHistoryQuery>,
 ) -> Result<Json<ApiResponse<Value>>, StatusCode> {
+    let end_date = if let Some(ref d) = params.base.end_date {
+        NaiveDate::parse_from_str(d, "%Y-%m-%d").map_err(|_| StatusCode::BAD_REQUEST)?
+    } else {
+        chrono::Utc::now().date_naive()
+    };
+
+    let account_ids = if let Some(ref ids_str) = params.base.account_ids {
+        parse_account_ids(ids_str).map_err(|_| StatusCode::BAD_REQUEST)?
+    } else {
+        Vec::new()
+    };
+
+    if account_ids.is_empty() {
+        return Ok(Json(ApiResponse {
+            success: true,
+            message: Some("Please select accounts".to_string()),
+            data: json!({ "accounts": [] }),
+        }));
+    }
+
+    let balances = state.data_source.get_account_balances_at_date(&account_ids, end_date).await
+        .map_err(|e| {
+            error!("Failed to fetch balances: {}", e);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+
+    let mut account_histories = Vec::new();
+    for (id, balance) in balances {
+        account_histories.push(json!({
+            "account_id": id,
+            "account_name": format!("Account {}", id), // Placeholder name
+            "history": [
+                {
+                    "date": end_date.to_string(),
+                    "balance": balance,
+                    "change": 0.0
+                }
+            ]
+        }));
+    }
+
     Ok(Json(ApiResponse {
         success: true,
-        message: Some("Balance history report generation will be implemented when data sources are configured".to_string()),
+        message: Some("Balance history report generated".to_string()),
         data: json!({
-            "report_type": "balance_history",
-            "request_parameters": {
-                "start_date": params.base.start_date,
-                "end_date": params.base.end_date,
-                "account_ids": params.base.account_ids,
-                "currency": params.base.currency.unwrap_or_else(|| "USD".to_string()),
-                "include_changes": params.include_changes.unwrap_or(true)
-            },
-            "placeholder_data": {
-                "currency": "USD",
-                "accounts": [
-                    {
-                        "account_id": 1,
-                        "account_name": "Checking Account",
-                        "history": [
-                            {
-                                "date": "2024-01-01",
-                                "balance": 5000.00,
-                                "change": 0.00
-                            },
-                            {
-                                "date": "2024-01-15",
-                                "balance": 4800.00,
-                                "change": -200.00
-                            },
-                            {
-                                "date": "2024-02-01",
-                                "balance": 5200.00,
-                                "change": 400.00
-                            }
-                        ]
-                    },
-                    {
-                        "account_id": 2,
-                        "account_name": "Savings Account",
-                        "history": [
-                            {
-                                "date": "2024-01-01",
-                                "balance": 3000.00,
-                                "change": 0.00
-                            },
-                            {
-                                "date": "2024-01-15",
-                                "balance": 3050.00,
-                                "change": 50.00
-                            },
-                            {
-                                "date": "2024-02-01",
-                                "balance": 3100.00,
-                                "change": 50.00
-                            }
-                        ]
-                    }
-                ]
-            }
+            "currency": "USD",
+            "accounts": account_histories
         }),
     }))
 }
@@ -679,44 +779,22 @@ async fn get_balance_history_report(
 /// - include_inactive: Include inactive accounts (default: false)
 /// - account_type: Filter by account type (asset, liability, etc.)
 async fn get_accounts(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Query(_params): Query<AccountQuery>,
-) -> Result<Json<ApiResponse<Vec<Value>>>, StatusCode> {
-    let accounts = vec![
-        json!({
-            "id": 1,
-            "name": "Checking Account",
-            "account_type": "asset",
-            "currency_code": "USD",
-            "current_balance": 5000.00,
-            "include_net_worth": true,
-            "active": true
-        }),
-        json!({
-            "id": 2,
-            "name": "Savings Account",
-            "account_type": "asset",
-            "currency_code": "USD",
-            "current_balance": 3000.00,
-            "include_net_worth": true,
-            "active": true
-        }),
-        json!({
-            "id": 3,
-            "name": "Credit Card",
-            "account_type": "liability",
-            "currency_code": "USD",
-            "current_balance": -2000.00,
-            "include_net_worth": true,
-            "active": true
-        }),
-    ];
-
-    Ok(Json(ApiResponse {
-        success: true,
-        message: Some("Account listing (simulated)".to_string()),
-        data: accounts,
-    }))
+) -> Result<Json<ApiResponse<Vec<Account>>>, StatusCode> {
+    match state.data_source.get_accounts().await {
+        Ok(accounts) => {
+            Ok(Json(ApiResponse {
+                success: true,
+                message: Some(format!("Retrieved {} accounts from {}", accounts.len(), state.data_source.source_name())),
+                data: accounts,
+            }))
+        },
+        Err(e) => {
+            error!("Failed to fetch accounts: {}", e);
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
 }
 
 /// Get account types
@@ -792,34 +870,37 @@ async fn save_account_selection(
 // Configuration endpoint handlers
 
 /// Get current configuration
-async fn get_config(State(_state): State<AppState>) -> Json<ApiResponse<Value>> {
+async fn get_config(State(state): State<AppState>) -> Json<ApiResponse<Value>> {
+    let config_manager = state.config_service.config_manager().await;
+    let config = config_manager.get_config();
+
     Json(ApiResponse {
         success: true,
         message: Some("Configuration retrieved".to_string()),
         data: json!({
-            "selectedAccounts": [1, 2, 3],
-            "baseCurrency": "USD",
+            "selectedAccounts": [], // This should come from preferences
+            "baseCurrency": config.database.url.as_ref().map_or("USD", |_| "USD"), // Placeholder
             "defaultDateRange": {
                 "start": "2024-01-01",
                 "end": "2024-12-31"
             },
             "database": {
-                "configured": false,
+                "configured": config.database.url.is_some(),
                 "connection_type": "postgresql",
-                "host": "",
+                "host": "", // Masked
                 "port": 5432,
                 "database": "",
                 "username": "",
                 "password": ""
             },
             "api": {
-                "configured": false,
-                "base_url": "",
-                "access_token": ""
+                "configured": config.api.base_url.is_some() && config.api.token.is_some(),
+                "base_url": config.api.base_url.clone().unwrap_or_default(),
+                "access_token": "" // Masked
             },
             "preferred_source": "api",
             "cache": {
-                "enabled": false,
+                "enabled": config.cache.enabled,
                 "provider": "redis"
             }
         }),
@@ -855,33 +936,31 @@ async fn update_config(
 
 /// Test connection to Firefly III
 async fn test_connection(
-    State(_state): State<AppState>,
-    Json(payload): Json<ConnectionTestPayload>,
+    State(state): State<AppState>,
+    Json(_payload): Json<ConnectionTestPayload>,
 ) -> Result<Json<ApiResponse<Value>>, StatusCode> {
-    // Validate connection type
-    if payload.preferred_source != "database" && payload.preferred_source != "api" {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    // We use the config service to test connections
+    let results = state.config_service.test_connections().await;
 
     let now = chrono::Utc::now().to_rfc3339();
 
     // Construct a response that matches ConnectionStatus expected by frontend
     let connection_status = json!({
         "database": {
-            "connected": false,
-            "error": "Database connection testing not yet implemented",
+            "connected": results.database.is_connected(),
+            "error": if let crate::config::service::ConnectionStatus::Error(e) = &results.database { Some(e.clone()) } else { None },
             "last_tested": now
         },
         "api": {
-            "connected": false,
-            "error": "API connection testing not yet implemented",
+            "connected": results.api.is_connected(),
+            "error": if let crate::config::service::ConnectionStatus::Error(e) = &results.api { Some(e.clone()) } else { None },
             "last_tested": now
         }
     });
 
     Ok(Json(ApiResponse {
         success: true,
-        message: Some("Connection test completed (with simulated results)".to_string()),
+        message: Some("Connection test completed".to_string()),
         data: connection_status,
     }))
 }
@@ -992,17 +1071,17 @@ pub struct UserPreferencesPayload {
 
 /// System status endpoint with comprehensive health information
 async fn system_status(State(state): State<AppState>) -> Json<Value> {
-    let uptime = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
+    let uptime = state.metrics.get_uptime_seconds();
+    let cache_ok = state.cache_manager.test_connection().await.is_ok();
+    let ds_ok = state.data_source.is_available().await;
 
     Json(json!({
         "application": {
             "name": "Firefly III Reporting Application",
             "version": "0.1.0",
             "build": "dev",
-            "uptime_seconds": uptime.as_secs(),
-            "uptime_human": format_duration(uptime)
+            "uptime_seconds": uptime,
+            "uptime_human": format_duration(Duration::from_secs(uptime))
         },
         "system": {
             "timestamp": chrono::Utc::now().to_rfc3339(),
@@ -1012,12 +1091,12 @@ async fn system_status(State(state): State<AppState>) -> Json<Value> {
         },
         "services": {
             "cache": {
-                "available": state.cache_available,
-                "status": if state.cache_available { "healthy" } else { "not_configured" }
+                "available": cache_ok,
+                "status": if cache_ok { "healthy" } else { "not_configured_or_error" }
             },
             "data_source": {
-                "available": state.data_source_available,
-                "status": if state.data_source_available { "healthy" } else { "not_configured" }
+                "available": ds_ok,
+                "status": if ds_ok { "healthy" } else { "not_configured_or_error" }
             }
         },
         "endpoints": {
@@ -1084,35 +1163,40 @@ fn format_duration(duration: std::time::Duration) -> String {
 
 /// Connection status monitoring endpoint
 async fn connection_status(State(state): State<AppState>) -> Json<Value> {
+    let cache_status = state.cache_manager.test_connection().await;
+    let ds_available = state.data_source.is_available().await;
+    let config_manager = state.config_service.config_manager().await;
+    let config = config_manager.get_config();
+
     Json(json!({
         "connections": {
             "cache": {
                 "type": "redis",
-                "status": if state.cache_available { "connected" } else { "not_configured" },
-                "url": "redis://localhost:6379", // This would come from config in real implementation
+                "status": if cache_status.is_ok() { "connected" } else { "not_configured_or_error" },
+                "url": config.cache.url.clone(),
                 "last_check": chrono::Utc::now().to_rfc3339(),
-                "error": if !state.cache_available { Some("Connection not established") } else { None }
+                "error": if let Err(ref e) = cache_status { Some(e.to_string()) } else { None }
             },
             "database": {
-                "type": "postgresql", // This would be dynamic based on config
-                "status": "not_configured",
-                "url": "not_configured",
+                "type": "postgresql",
+                "status": if config.database.enabled && ds_available { "connected" } else if config.database.enabled { "error" } else { "not_configured" },
+                "url": config.database.url.as_ref().map_or("not_configured", |u| u),
                 "last_check": chrono::Utc::now().to_rfc3339(),
-                "error": "Database connection not yet configured"
+                "error": if config.database.enabled && !ds_available { Some("Database enabled but not available") } else { None }
             },
             "firefly_api": {
                 "type": "rest_api",
-                "status": "not_configured",
-                "url": "not_configured",
+                "status": if config.api.enabled && ds_available { "connected" } else if config.api.enabled { "error" } else { "not_configured" },
+                "url": config.api.base_url.as_ref().map_or("not_configured", |u| u),
                 "last_check": chrono::Utc::now().to_rfc3339(),
-                "error": "Firefly III API connection not yet configured"
+                "error": if config.api.enabled && !ds_available { Some("API enabled but not available") } else { None }
             }
         },
         "summary": {
             "total_connections": 3,
-            "healthy_connections": if state.cache_available { 1 } else { 0 },
-            "failed_connections": 0,
-            "not_configured": if state.cache_available { 2 } else { 3 }
+            "healthy_connections": if ds_available { if cache_status.is_ok() { 2 } else { 1 } } else { if cache_status.is_ok() { 1 } else { 0 } },
+            "failed_connections": if !ds_available { 1 } else { 0 },
+            "not_configured": if !config.database.enabled && !config.api.enabled { 2 } else { 1 }
         },
         "timestamp": chrono::Utc::now().to_rfc3339()
     }))

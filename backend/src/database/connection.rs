@@ -35,6 +35,9 @@ pub struct DatabasePool {
 impl DatabasePool {
     /// Create a new database connection pool
     pub async fn new(config: DatabaseConfig) -> Result<Self> {
+        // Explicitly install drivers for sqlx::any
+        sqlx::any::install_default_drivers();
+
         info!("Creating database connection pool with URL: {}",
               mask_credentials(&config.url));
 
