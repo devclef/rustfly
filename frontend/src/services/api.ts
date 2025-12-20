@@ -14,14 +14,6 @@ const createApiClient = (): AxiosInstance => {
   // Request interceptor for adding auth tokens, logging, etc.
   client.interceptors.request.use(
     (config) => {
-      // Add timestamp to prevent caching
-      if (config.method === 'get') {
-        config.params = {
-          ...config.params,
-          _t: Date.now(),
-        };
-      }
-
       // Log request in development
       if (import.meta.env.DEV) {
         console.log(`🚀 API Request: ${config.method?.toUpperCase()} ${config.url}`, {
@@ -70,7 +62,7 @@ const createApiClient = (): AxiosInstance => {
           suggested_actions: error.response.data.suggested_actions || ['Please try again later'],
           timestamp: error.response.data.timestamp || new Date().toISOString(),
         };
-        
+
         return Promise.reject(errorData);
       }
 
@@ -146,9 +138,9 @@ export const withLoadingState = async <T>(
   try {
     setLoading(true);
     setError(null);
-    
+
     const response = await apiCall();
-    
+
     if (response.success) {
       return response.data;
     } else {

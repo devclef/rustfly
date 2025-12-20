@@ -25,17 +25,17 @@ async fn main() -> anyhow::Result<()> {
     // Configure server
     let tls_config = TlsConfig::from_env();
     let addr = SocketAddr::from(([0, 0, 0, 0], 8080));
-    
+
     if tls_config.should_use_tls() {
         warn!("TLS configuration detected but not fully implemented in this version");
         warn!("For production deployment, use a reverse proxy (nginx/traefik) for TLS termination");
     }
-    
+
     info!("Starting HTTP server on {} (use reverse proxy for HTTPS in production)", addr);
-    
+
     // Start HTTP server
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
 
     Ok(())
 }

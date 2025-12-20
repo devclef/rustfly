@@ -73,7 +73,7 @@ impl ApiAuth {
     pub fn get_endpoint_url(&self, endpoint: &str) -> Result<String> {
         let base = self.base_url.trim_end_matches('/');
         let endpoint = endpoint.trim_start_matches('/');
-        
+
         // Ensure we have the API prefix
         let api_endpoint = if endpoint.starts_with("api/") {
             endpoint.to_string()
@@ -92,7 +92,7 @@ pub struct ApiError {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct ApiResponse<T> {
+pub struct FireflyApiResponse<T> {
     pub data: T,
     pub meta: Option<serde_json::Value>,
     pub links: Option<serde_json::Value>,
@@ -108,7 +108,7 @@ mod tests {
             "test_token_123456789".to_string(),
             "https://firefly.example.com".to_string(),
         );
-        
+
         assert_eq!(auth.token, "test_token_123456789");
         assert_eq!(auth.base_url, "https://firefly.example.com");
     }
@@ -119,13 +119,13 @@ mod tests {
             "test_token".to_string(),
             "https://firefly.example.com".to_string(),
         );
-        
+
         let headers = auth.create_headers().unwrap();
-        
+
         assert!(headers.contains_key(AUTHORIZATION));
         assert!(headers.contains_key(ACCEPT));
         assert!(headers.contains_key(CONTENT_TYPE));
-        
+
         let auth_header = headers.get(AUTHORIZATION).unwrap().to_str().unwrap();
         assert_eq!(auth_header, "Bearer test_token");
     }

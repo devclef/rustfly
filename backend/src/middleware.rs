@@ -281,7 +281,10 @@ fn extract_client_id(request: &Request) -> String {
     if let Some(forwarded) = request.headers().get("x-forwarded-for") {
         if let Ok(forwarded_str) = forwarded.to_str() {
             if let Some(ip) = forwarded_str.split(',').next() {
-                return ip.trim().to_string();
+                let ip = ip.trim();
+                if !ip.is_empty() {
+                    return ip.to_string();
+                }
             }
         }
     }
@@ -289,11 +292,34 @@ fn extract_client_id(request: &Request) -> String {
     // Try X-Real-IP header
     if let Some(real_ip) = request.headers().get("x-real-ip") {
         if let Ok(ip_str) = real_ip.to_str() {
-            return ip_str.to_string();
+            let ip = ip_str.trim();
+            if !ip.is_empty() {
+                return ip.to_string();
+            }
         }
     }
 
-    // Fallback to connection info (not available in this context, use placeholder)
+    // Try standard Forwarded header
+    if let Some(forwarded) = request.headers().get("forwarded") {
+        if let Ok(forwarded_str) = forwarded.to_str() {
+            // Forwarded: for=192.0.2.60;proto=http;by=203.0.113.43
+            for part in forwarded_str.split(';') {
+                let part = part.trim();
+                if part.to_lowercase().starts_with("for=") {
+                    let ip = &part[4..].trim_matches('"').trim();
+                    if !ip.is_empty() {
+                        return ip.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback to connection info (using ConnectInfo if available)
+    if let Some(addr) = request.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>() {
+        return addr.0.ip().to_string();
+    }
+
     "unknown".to_string()
 }
 

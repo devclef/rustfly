@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-use crate::api::{ApiAuth, ApiResponse, ApiError, RateLimiter, RetryHandler, RetryConfig, RetryDecision};
+use crate::api::{ApiAuth, FireflyApiResponse, ApiError, RateLimiter, RetryHandler, RetryConfig, RetryDecision};
 use shared::{Account, Transaction, AccountType};
 
 #[derive(Debug, Clone)]
@@ -65,7 +65,7 @@ impl FireflyApiClient {
         info!("Testing Firefly III API connection");
 
         let response = self.make_request("about", reqwest::Method::GET, None::<()>).await?;
-        
+
         if response.status().is_success() {
             info!("Firefly III API connection test successful");
             Ok(())
@@ -82,7 +82,7 @@ impl FireflyApiClient {
         debug!("Fetching accounts from Firefly III API");
 
         let response = self.make_request("accounts", reqwest::Method::GET, None::<()>).await?;
-        let api_response: ApiResponse<Vec<FireflyAccount>> = self.parse_response(response).await?;
+        let api_response: FireflyApiResponse<Vec<FireflyAccount>> = self.parse_response(response).await?;
 
         let accounts: Result<Vec<Account>> = api_response.data
             .into_iter()
@@ -103,7 +103,7 @@ impl FireflyApiClient {
         debug!("Fetching {} accounts by IDs from API", account_ids.len());
 
         let mut accounts = Vec::new();
-        
+
         // Firefly III API doesn't support bulk account fetching by IDs,
         // so we need to fetch them individually
         for &account_id in account_ids {
@@ -126,7 +126,7 @@ impl FireflyApiClient {
 
         let endpoint = format!("accounts/{}", account_id);
         let response = self.make_request(&endpoint, reqwest::Method::GET, None::<()>).await?;
-        let api_response: ApiResponse<FireflyAccount> = self.parse_response(response).await?;
+        let api_response: FireflyApiResponse<FireflyAccount> = self.parse_response(response).await?;
 
         api_response.data.try_into()
     }
@@ -188,7 +188,7 @@ impl FireflyApiClient {
         );
 
         let response = self.make_request(&endpoint, reqwest::Method::GET, None::<()>).await?;
-        let api_response: ApiResponse<Vec<FireflyTransaction>> = self.parse_response(response).await?;
+        let api_response: FireflyApiResponse<Vec<FireflyTransaction>> = self.parse_response(response).await?;
 
         let transactions: Result<Vec<Transaction>> = api_response.data
             .into_iter()

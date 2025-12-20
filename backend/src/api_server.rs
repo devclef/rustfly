@@ -89,6 +89,13 @@ pub struct BalanceHistoryQuery {
     pub include_changes: Option<bool>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct ApiResponse<T> {
+    pub data: T,
+    pub success: bool,
+    pub message: Option<String>,
+}
+
 /// Application state shared across all handlers
 #[derive(Clone)]
 pub struct AppState {
@@ -115,7 +122,7 @@ impl AppState {
             cache_available,
             data_source_available,
             metrics: MetricsCollector::new(),
-            rate_limiter: MiddlewareRateLimiter::new(100, 60), // 100 requests per minute
+            rate_limiter: MiddlewareRateLimiter::new(1000, 60), // 1000 requests per minute in dev
         })
     }
 }
@@ -245,7 +252,10 @@ fn api_routes() -> Router<AppState> {
         // Account management endpoints
         .nest("/accounts", account_routes())
         // Configuration endpoints
-        .nest("/config", config_routes())
+        .route("/config", get(get_config).post(update_config).put(update_config))
+        .route("/config/connection", get(get_config).post(update_config))
+        .route("/config/connection/test", post(test_connection))
+        .route("/config/preferences", get(get_user_preferences).post(update_user_preferences))
 }
 
 /// Create report-specific routes
@@ -264,18 +274,6 @@ fn account_routes() -> Router<AppState> {
         .route("/types", get(get_account_types))
         .route("/selection", get(get_account_selection))
         .route("/selection", post(save_account_selection))
-}
-
-/// Create configuration routes
-fn config_routes() -> Router<AppState> {
-    Router::new()
-        .route("/", get(get_config))
-        .route("/", post(update_config))
-        .route("/connection", get(get_config))
-        .route("/connection", post(update_config))
-        .route("/connection/test", post(test_connection))
-        .route("/preferences", get(get_user_preferences))
-        .route("/preferences", post(update_user_preferences))
 }
 
 /// Root endpoint handler
@@ -381,21 +379,25 @@ async fn metrics(State(state): State<AppState>) -> impl axum::response::IntoResp
 }
 
 /// API status endpoint
-async fn api_status() -> Json<Value> {
-    Json(json!({
-        "api_version": "v1",
-        "status": "operational",
-        "available_endpoints": {
-            "reports": {
-                "networth": "/api/reports/networth",
-                "income-expenses": "/api/reports/income-expenses",
-                "categories": "/api/reports/categories",
-                "balance-history": "/api/reports/balance-history"
-            },
-            "accounts": "/api/accounts",
-            "config": "/api/config"
-        }
-    }))
+async fn api_status() -> Json<ApiResponse<Value>> {
+    Json(ApiResponse {
+        success: true,
+        message: Some("API status retrieved".to_string()),
+        data: json!({
+            "api_version": "v1",
+            "status": "operational",
+            "available_endpoints": {
+                "reports": {
+                    "networth": "/api/reports/networth",
+                    "income-expenses": "/api/reports/income-expenses",
+                    "categories": "/api/reports/categories",
+                    "balance-history": "/api/reports/balance-history"
+                },
+                "accounts": "/api/accounts",
+                "config": "/api/config"
+            }
+        }),
+    })
 }
 
 // Report generation endpoint handlers
@@ -411,7 +413,7 @@ async fn api_status() -> Json<Value> {
 async fn get_networth_report(
     State(_state): State<AppState>,
     Query(params): Query<NetWorthQuery>,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<ApiResponse<Value>>, StatusCode> {
     // Validate query parameters
     if let Some(ref start_date) = params.base.start_date {
         if !validate_date_format(start_date) {
@@ -439,41 +441,43 @@ async fn get_networth_report(
 
     // For now, return a placeholder response that acknowledges the query parameters
     // This will be implemented with actual data source integration in future tasks
-    Ok(Json(json!({
-        "report_type": "networth",
-        "status": "not_implemented",
-        "message": "Net worth report generation will be implemented when data sources are configured",
-        "request_parameters": {
-            "start_date": params.base.start_date,
-            "end_date": params.base.end_date,
-            "account_ids": params.base.account_ids,
-            "currency": params.base.currency.unwrap_or_else(|| "USD".to_string()),
-            "granularity": params.granularity.unwrap_or_else(|| "monthly".to_string())
-        },
-        "placeholder_data": {
-            "currency": "USD",
-            "data_points": [
-                {
-                    "date": "2024-01-01",
-                    "value": 10000.00,
-                    "account_breakdown": {
-                        "1": 5000.00,
-                        "2": 3000.00,
-                        "3": 2000.00
+    Ok(Json(ApiResponse {
+        success: true,
+        message: Some("Net worth report generation will be implemented when data sources are configured".to_string()),
+        data: json!({
+            "report_type": "networth",
+            "request_parameters": {
+                "start_date": params.base.start_date,
+                "end_date": params.base.end_date,
+                "account_ids": params.base.account_ids,
+                "currency": params.base.currency.unwrap_or_else(|| "USD".to_string()),
+                "granularity": params.granularity.unwrap_or_else(|| "monthly".to_string())
+            },
+            "placeholder_data": {
+                "currency": "USD",
+                "data_points": [
+                    {
+                        "date": "2024-01-01",
+                        "value": 10000.00,
+                        "account_breakdown": {
+                            "1": 5000.00,
+                            "2": 3000.00,
+                            "3": 2000.00
+                        }
+                    },
+                    {
+                        "date": "2024-02-01",
+                        "value": 10500.00,
+                        "account_breakdown": {
+                            "1": 5200.00,
+                            "2": 3100.00,
+                            "3": 2200.00
+                        }
                     }
-                },
-                {
-                    "date": "2024-02-01",
-                    "value": 10500.00,
-                    "account_breakdown": {
-                        "1": 5200.00,
-                        "2": 3100.00,
-                        "3": 2200.00
-                    }
-                }
-            ]
-        }
-    })))
+                ]
+            }
+        }),
+    }))
 }
 
 /// Get income vs expenses report
@@ -488,43 +492,45 @@ async fn get_networth_report(
 async fn get_income_expenses_report(
     State(_state): State<AppState>,
     Query(params): Query<IncomeExpensesQuery>,
-) -> Result<Json<Value>, StatusCode> {
-    Ok(Json(json!({
-        "report_type": "income_expenses",
-        "status": "not_implemented",
-        "message": "Income vs expenses report generation will be implemented when data sources are configured",
-        "request_parameters": {
-            "start_date": params.base.start_date,
-            "end_date": params.base.end_date,
-            "account_ids": params.base.account_ids,
-            "currency": params.base.currency.unwrap_or_else(|| "USD".to_string()),
-            "period": params.period.unwrap_or_else(|| "monthly".to_string()),
-            "include_trends": params.include_trends.unwrap_or(true)
-        },
-        "placeholder_data": {
-            "currency": "USD",
-            "period": "monthly",
-            "data_points": [
-                {
-                    "date": "2024-01-01",
-                    "income": 5000.00,
-                    "expenses": 3500.00,
-                    "net": 1500.00
-                },
-                {
-                    "date": "2024-02-01",
-                    "income": 5200.00,
-                    "expenses": 3600.00,
-                    "net": 1600.00
+) -> Result<Json<ApiResponse<Value>>, StatusCode> {
+    Ok(Json(ApiResponse {
+        success: true,
+        message: Some("Income vs expenses report generation will be implemented when data sources are configured".to_string()),
+        data: json!({
+            "report_type": "income_expenses",
+            "request_parameters": {
+                "start_date": params.base.start_date,
+                "end_date": params.base.end_date,
+                "account_ids": params.base.account_ids,
+                "currency": params.base.currency.unwrap_or_else(|| "USD".to_string()),
+                "period": params.period.unwrap_or_else(|| "monthly".to_string()),
+                "include_trends": params.include_trends.unwrap_or(true)
+            },
+            "placeholder_data": {
+                "currency": "USD",
+                "period": "monthly",
+                "data_points": [
+                    {
+                        "date": "2024-01-01",
+                        "income": 5000.00,
+                        "expenses": 3500.00,
+                        "net": 1500.00
+                    },
+                    {
+                        "date": "2024-02-01",
+                        "income": 5200.00,
+                        "expenses": 3600.00,
+                        "net": 1600.00
+                    }
+                ],
+                "trend_analysis": {
+                    "income_trend": "increasing",
+                    "expense_trend": "stable",
+                    "net_trend": "increasing"
                 }
-            ],
-            "trend_analysis": {
-                "income_trend": "increasing",
-                "expense_trend": "stable",
-                "net_trend": "increasing"
             }
-        }
-    })))
+        }),
+    }))
 }
 
 /// Get category breakdown report
@@ -539,52 +545,54 @@ async fn get_income_expenses_report(
 async fn get_categories_report(
     State(_state): State<AppState>,
     Query(params): Query<CategoriesQuery>,
-) -> Result<Json<Value>, StatusCode> {
-    Ok(Json(json!({
-        "report_type": "categories",
-        "status": "not_implemented",
-        "message": "Category breakdown report generation will be implemented when data sources are configured",
-        "request_parameters": {
-            "start_date": params.base.start_date,
-            "end_date": params.base.end_date,
-            "account_ids": params.base.account_ids,
-            "currency": params.base.currency.unwrap_or_else(|| "USD".to_string()),
-            "breakdown_type": params.breakdown_type.unwrap_or_else(|| "expenses".to_string()),
-            "min_amount": params.min_amount.unwrap_or(0.0)
-        },
-        "placeholder_data": {
-            "currency": "USD",
-            "breakdown_type": "expenses",
-            "categories": [
-                {
-                    "name": "Food & Dining",
-                    "amount": 800.00,
-                    "percentage": 22.86,
-                    "transaction_count": 45
-                },
-                {
-                    "name": "Transportation",
-                    "amount": 600.00,
-                    "percentage": 17.14,
-                    "transaction_count": 12
-                },
-                {
-                    "name": "Shopping",
-                    "amount": 500.00,
-                    "percentage": 14.29,
-                    "transaction_count": 23
-                },
-                {
-                    "name": "Utilities",
-                    "amount": 400.00,
-                    "percentage": 11.43,
-                    "transaction_count": 8
-                }
-            ],
-            "total_amount": 3500.00,
-            "total_transactions": 88
-        }
-    })))
+) -> Result<Json<ApiResponse<Value>>, StatusCode> {
+    Ok(Json(ApiResponse {
+        success: true,
+        message: Some("Category breakdown report generation will be implemented when data sources are configured".to_string()),
+        data: json!({
+            "report_type": "categories",
+            "request_parameters": {
+                "start_date": params.base.start_date,
+                "end_date": params.base.end_date,
+                "account_ids": params.base.account_ids,
+                "currency": params.base.currency.unwrap_or_else(|| "USD".to_string()),
+                "breakdown_type": params.breakdown_type.unwrap_or_else(|| "expenses".to_string()),
+                "min_amount": params.min_amount.unwrap_or(0.0)
+            },
+            "placeholder_data": {
+                "currency": "USD",
+                "breakdown_type": "expenses",
+                "categories": [
+                    {
+                        "name": "Food & Dining",
+                        "amount": 800.00,
+                        "percentage": 22.86,
+                        "transaction_count": 45
+                    },
+                    {
+                        "name": "Transportation",
+                        "amount": 600.00,
+                        "percentage": 17.14,
+                        "transaction_count": 12
+                    },
+                    {
+                        "name": "Shopping",
+                        "amount": 500.00,
+                        "percentage": 14.29,
+                        "transaction_count": 23
+                    },
+                    {
+                        "name": "Utilities",
+                        "amount": 400.00,
+                        "percentage": 11.43,
+                        "transaction_count": 8
+                    }
+                ],
+                "total_amount": 3500.00,
+                "total_transactions": 88
+            }
+        }),
+    }))
 }
 
 /// Get balance history report
@@ -598,66 +606,68 @@ async fn get_categories_report(
 async fn get_balance_history_report(
     State(_state): State<AppState>,
     Query(params): Query<BalanceHistoryQuery>,
-) -> Result<Json<Value>, StatusCode> {
-    Ok(Json(json!({
-        "report_type": "balance_history",
-        "status": "not_implemented",
-        "message": "Balance history report generation will be implemented when data sources are configured",
-        "request_parameters": {
-            "start_date": params.base.start_date,
-            "end_date": params.base.end_date,
-            "account_ids": params.base.account_ids,
-            "currency": params.base.currency.unwrap_or_else(|| "USD".to_string()),
-            "include_changes": params.include_changes.unwrap_or(true)
-        },
-        "placeholder_data": {
-            "currency": "USD",
-            "accounts": [
-                {
-                    "account_id": 1,
-                    "account_name": "Checking Account",
-                    "history": [
-                        {
-                            "date": "2024-01-01",
-                            "balance": 5000.00,
-                            "change": 0.00
-                        },
-                        {
-                            "date": "2024-01-15",
-                            "balance": 4800.00,
-                            "change": -200.00
-                        },
-                        {
-                            "date": "2024-02-01",
-                            "balance": 5200.00,
-                            "change": 400.00
-                        }
-                    ]
-                },
-                {
-                    "account_id": 2,
-                    "account_name": "Savings Account",
-                    "history": [
-                        {
-                            "date": "2024-01-01",
-                            "balance": 3000.00,
-                            "change": 0.00
-                        },
-                        {
-                            "date": "2024-01-15",
-                            "balance": 3050.00,
-                            "change": 50.00
-                        },
-                        {
-                            "date": "2024-02-01",
-                            "balance": 3100.00,
-                            "change": 50.00
-                        }
-                    ]
-                }
-            ]
-        }
-    })))
+) -> Result<Json<ApiResponse<Value>>, StatusCode> {
+    Ok(Json(ApiResponse {
+        success: true,
+        message: Some("Balance history report generation will be implemented when data sources are configured".to_string()),
+        data: json!({
+            "report_type": "balance_history",
+            "request_parameters": {
+                "start_date": params.base.start_date,
+                "end_date": params.base.end_date,
+                "account_ids": params.base.account_ids,
+                "currency": params.base.currency.unwrap_or_else(|| "USD".to_string()),
+                "include_changes": params.include_changes.unwrap_or(true)
+            },
+            "placeholder_data": {
+                "currency": "USD",
+                "accounts": [
+                    {
+                        "account_id": 1,
+                        "account_name": "Checking Account",
+                        "history": [
+                            {
+                                "date": "2024-01-01",
+                                "balance": 5000.00,
+                                "change": 0.00
+                            },
+                            {
+                                "date": "2024-01-15",
+                                "balance": 4800.00,
+                                "change": -200.00
+                            },
+                            {
+                                "date": "2024-02-01",
+                                "balance": 5200.00,
+                                "change": 400.00
+                            }
+                        ]
+                    },
+                    {
+                        "account_id": 2,
+                        "account_name": "Savings Account",
+                        "history": [
+                            {
+                                "date": "2024-01-01",
+                                "balance": 3000.00,
+                                "change": 0.00
+                            },
+                            {
+                                "date": "2024-01-15",
+                                "balance": 3050.00,
+                                "change": 50.00
+                            },
+                            {
+                                "date": "2024-02-01",
+                                "balance": 3100.00,
+                                "change": 50.00
+                            }
+                        ]
+                    }
+                ]
+            }
+        }),
+    }))
 }
 
 
@@ -670,95 +680,94 @@ async fn get_balance_history_report(
 /// - account_type: Filter by account type (asset, liability, etc.)
 async fn get_accounts(
     State(_state): State<AppState>,
-    Query(params): Query<AccountQuery>,
-) -> Result<Json<Value>, StatusCode> {
-    Ok(Json(json!({
-        "status": "not_implemented",
-        "message": "Account listing will be implemented when data sources are configured",
-        "request_parameters": {
-            "include_inactive": params.include_inactive.unwrap_or(false),
-            "account_type": params.account_type
-        },
-        "placeholder_data": {
-            "accounts": [
-                {
-                    "id": 1,
-                    "name": "Checking Account",
-                    "type": "asset",
-                    "currency": "USD",
-                    "current_balance": 5000.00,
-                    "include_net_worth": true,
-                    "active": true
-                },
-                {
-                    "id": 2,
-                    "name": "Savings Account",
-                    "type": "asset",
-                    "currency": "USD",
-                    "current_balance": 3000.00,
-                    "include_net_worth": true,
-                    "active": true
-                },
-                {
-                    "id": 3,
-                    "name": "Credit Card",
-                    "type": "liability",
-                    "currency": "USD",
-                    "current_balance": -2000.00,
-                    "include_net_worth": true,
-                    "active": true
-                }
-            ],
-            "total_count": 3
-        }
-    })))
-}
+    Query(_params): Query<AccountQuery>,
+) -> Result<Json<ApiResponse<Vec<Value>>>, StatusCode> {
+    let accounts = vec![
+        json!({
+            "id": 1,
+            "name": "Checking Account",
+            "account_type": "asset",
+            "currency_code": "USD",
+            "current_balance": 5000.00,
+            "include_net_worth": true,
+            "active": true
+        }),
+        json!({
+            "id": 2,
+            "name": "Savings Account",
+            "account_type": "asset",
+            "currency_code": "USD",
+            "current_balance": 3000.00,
+            "include_net_worth": true,
+            "active": true
+        }),
+        json!({
+            "id": 3,
+            "name": "Credit Card",
+            "account_type": "liability",
+            "currency_code": "USD",
+            "current_balance": -2000.00,
+            "include_net_worth": true,
+            "active": true
+        }),
+    ];
 
-/// Get account types
-async fn get_account_types(State(_state): State<AppState>) -> Json<Value> {
-    Json(json!({
-        "account_types": [
-            {
-                "type": "asset",
-                "description": "Asset accounts (checking, savings, investments)",
-                "include_in_net_worth": true
-            },
-            {
-                "type": "liability",
-                "description": "Liability accounts (credit cards, loans)",
-                "include_in_net_worth": true
-            },
-            {
-                "type": "expense",
-                "description": "Expense accounts",
-                "include_in_net_worth": false
-            },
-            {
-                "type": "revenue",
-                "description": "Revenue/income accounts",
-                "include_in_net_worth": false
-            }
-        ]
+    Ok(Json(ApiResponse {
+        success: true,
+        message: Some("Account listing (simulated)".to_string()),
+        data: accounts,
     }))
 }
 
+/// Get account types
+async fn get_account_types(State(_state): State<AppState>) -> Json<ApiResponse<Value>> {
+    Json(ApiResponse {
+        success: true,
+        message: None,
+        data: json!({
+            "account_types": [
+                {
+                    "type": "asset",
+                    "description": "Asset accounts (checking, savings, investments)",
+                    "include_in_net_worth": true
+                },
+                {
+                    "type": "liability",
+                    "description": "Liability accounts (credit cards, loans)",
+                    "include_in_net_worth": true
+                },
+                {
+                    "type": "expense",
+                    "description": "Expense accounts",
+                    "include_in_net_worth": false
+                },
+                {
+                    "type": "revenue",
+                    "description": "Revenue/income accounts",
+                    "include_in_net_worth": false
+                }
+            ]
+        }),
+    })
+}
+
 /// Get saved account selection
-async fn get_account_selection(State(_state): State<AppState>) -> Result<Json<Value>, StatusCode> {
-    Ok(Json(json!({
-        "status": "not_implemented",
-        "message": "Account selection retrieval will be implemented when persistence is configured",
-        "placeholder_data": {
+async fn get_account_selection(State(_state): State<AppState>) -> Result<Json<ApiResponse<Value>>, StatusCode> {
+    Ok(Json(ApiResponse {
+        success: true,
+        message: Some("Account selection retrieval will be implemented when persistence is configured".to_string()),
+        data: json!({
             "selected_account_ids": [1, 2, 3],
             "last_updated": "2024-01-15T10:30:00Z"
-        }
-    })))
+        }),
+    }))
 }
 
 /// Save account selection
 async fn save_account_selection(
     State(_state): State<AppState>,
     Json(payload): Json<AccountSelectionPayload>,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<ApiResponse<Value>>, StatusCode> {
     // Validate account IDs
     if payload.account_ids.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
@@ -770,52 +779,58 @@ async fn save_account_selection(
         }
     }
 
-    Ok(Json(json!({
-        "status": "not_implemented",
-        "message": "Account selection saving will be implemented when persistence is configured",
-        "received_data": {
+    Ok(Json(ApiResponse {
+        success: true,
+        message: Some("Account selection saving will be implemented when persistence is configured".to_string()),
+        data: json!({
             "account_ids": payload.account_ids,
             "timestamp": chrono::Utc::now().to_rfc3339()
-        }
-    })))
+        }),
+    }))
 }
 
 // Configuration endpoint handlers
 
 /// Get current configuration
-async fn get_config(State(_state): State<AppState>) -> Json<Value> {
-    Json(json!({
-        "status": "not_implemented",
-        "message": "Configuration retrieval will be implemented when persistence is configured",
-        "database": {
-            "configured": false,
-            "connection_type": "postgresql",
-            "host": "",
-            "port": 5432,
-            "database": "",
-            "username": "",
-            "password": ""
-        },
-        "api": {
-            "configured": false,
-            "base_url": "",
-            "access_token": ""
-        },
-        "preferred_source": "api",
-        "cache": {
-            "enabled": false,
-            "provider": "redis"
-        },
-        "default_currency": "USD",
-        "default_date_range": "last_30_days"
-    }))
+async fn get_config(State(_state): State<AppState>) -> Json<ApiResponse<Value>> {
+    Json(ApiResponse {
+        success: true,
+        message: Some("Configuration retrieved".to_string()),
+        data: json!({
+            "selectedAccounts": [1, 2, 3],
+            "baseCurrency": "USD",
+            "defaultDateRange": {
+                "start": "2024-01-01",
+                "end": "2024-12-31"
+            },
+            "database": {
+                "configured": false,
+                "connection_type": "postgresql",
+                "host": "",
+                "port": 5432,
+                "database": "",
+                "username": "",
+                "password": ""
+            },
+            "api": {
+                "configured": false,
+                "base_url": "",
+                "access_token": ""
+            },
+            "preferred_source": "api",
+            "cache": {
+                "enabled": false,
+                "provider": "redis"
+            }
+        }),
+    })
 }
 
 /// Update configuration
 async fn update_config(
     State(_state): State<AppState>,
     Json(payload): Json<ConfigPayload>,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<ApiResponse<Value>>, StatusCode> {
     // Basic validation
     if let Some(ref currency) = payload.default_currency {
         if !validate_currency_code(currency) {
@@ -823,54 +838,74 @@ async fn update_config(
         }
     }
 
-    Ok(Json(json!({
-        "status": "not_implemented",
-        "message": "Configuration update will be implemented when persistence is configured",
-        "received_data": payload
-    })))
+    if let Some(ref currency) = payload.base_currency {
+        if !validate_currency_code(currency) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+
+    Ok(Json(ApiResponse {
+        success: true,
+        message: Some("Configuration update (simulated)".to_string()),
+        data: json!({
+            "received_data": payload
+        }),
+    }))
 }
 
 /// Test connection to Firefly III
 async fn test_connection(
     State(_state): State<AppState>,
     Json(payload): Json<ConnectionTestPayload>,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<ApiResponse<Value>>, StatusCode> {
     // Validate connection type
-    if payload.connection_type != "database" && payload.connection_type != "api" {
+    if payload.preferred_source != "database" && payload.preferred_source != "api" {
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    Ok(Json(json!({
-        "status": "not_implemented",
-        "message": "Connection testing will be implemented when data sources are configured",
-        "connection_type": payload.connection_type,
-        "test_result": {
-            "success": false,
-            "message": "Connection testing not yet implemented"
+    let now = chrono::Utc::now().to_rfc3339();
+
+    // Construct a response that matches ConnectionStatus expected by frontend
+    let connection_status = json!({
+        "database": {
+            "connected": false,
+            "error": "Database connection testing not yet implemented",
+            "last_tested": now
+        },
+        "api": {
+            "connected": false,
+            "error": "API connection testing not yet implemented",
+            "last_tested": now
         }
-    })))
+    });
+
+    Ok(Json(ApiResponse {
+        success: true,
+        message: Some("Connection test completed (with simulated results)".to_string()),
+        data: connection_status,
+    }))
 }
 
 /// Get user preferences
-async fn get_user_preferences(State(_state): State<AppState>) -> Json<Value> {
-    Json(json!({
-        "status": "not_implemented",
-        "message": "User preferences retrieval will be implemented when persistence is configured",
-        "placeholder_data": {
+async fn get_user_preferences(State(_state): State<AppState>) -> Json<ApiResponse<Value>> {
+    Json(ApiResponse {
+        success: true,
+        message: Some("User preferences retrieval will be implemented when persistence is configured".to_string()),
+        data: json!({
             "theme": "light",
             "default_currency": "USD",
             "date_format": "YYYY-MM-DD",
             "chart_colors": ["#3b82f6", "#10b981", "#f59e0b", "#ef4444"],
             "default_account_selection": [1, 2, 3]
-        }
-    }))
+        }),
+    })
 }
 
 /// Update user preferences
 async fn update_user_preferences(
     State(_state): State<AppState>,
     Json(payload): Json<UserPreferencesPayload>,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<ApiResponse<Value>>, StatusCode> {
     // Validate currency if provided
     if let Some(ref currency) = payload.default_currency {
         if !validate_currency_code(currency) {
@@ -878,11 +913,13 @@ async fn update_user_preferences(
         }
     }
 
-    Ok(Json(json!({
-        "status": "not_implemented",
-        "message": "User preferences update will be implemented when persistence is configured",
-        "received_data": payload
-    })))
+    Ok(Json(ApiResponse {
+        success: true,
+        message: Some("User preferences update will be implemented when persistence is configured".to_string()),
+        data: json!({
+            "received_data": payload
+        }),
+    }))
 }
 
 // Query and payload structures for account and config endpoints
@@ -909,6 +946,13 @@ pub struct ConfigPayload {
     pub database: Option<DatabaseConnectionConfig>,
     pub api: Option<ApiConnectionConfig>,
     pub preferred_source: Option<String>,
+    // Add support for account selection from Accounts page
+    #[serde(rename = "selectedAccounts")]
+    pub selected_accounts: Option<Vec<i64>>,
+    #[serde(rename = "baseCurrency")]
+    pub base_currency: Option<String>,
+    #[serde(rename = "defaultDateRange")]
+    pub default_date_range: Option<Value>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -930,10 +974,9 @@ pub struct ApiConnectionConfig {
 
 #[derive(Debug, Deserialize)]
 pub struct ConnectionTestPayload {
-    pub connection_type: String, // "database" or "api"
-    pub database_url: Option<String>,
-    pub api_url: Option<String>,
-    pub api_token: Option<String>,
+    pub preferred_source: String,
+    pub database: Option<DatabaseConnectionConfig>,
+    pub api: Option<ApiConnectionConfig>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
