@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use crate::data_source::traits::DataSource;
+use shared::currency::{Currency, CurrencyConverter};
 use shared::{Account, AccountType, DateRange, Transaction, ValidationError};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,11 +67,15 @@ pub struct TabularReport {
 
 pub struct CategoryBreakdownCalculator<T: DataSource> {
     data_source: T,
+    currency_converter: CurrencyConverter,
 }
 
 impl<T: DataSource> CategoryBreakdownCalculator<T> {
     pub fn new(data_source: T) -> Self {
-        Self { data_source }
+        Self {
+            data_source,
+            currency_converter: CurrencyConverter::new(),
+        }
     }
 
     /// Generate category breakdown report for selected accounts over a date range
@@ -91,7 +96,7 @@ impl<T: DataSource> CategoryBreakdownCalculator<T> {
         // Get accounts and transactions
         let accounts = self.data_source.get_accounts().await
             .map_err(|e| ValidationError::DataSourceError(e.to_string()))?;
-        
+
         let transactions = self.data_source.get_transactions(
             selected_accounts,
             date_range.start,
@@ -113,11 +118,17 @@ impl<T: DataSource> CategoryBreakdownCalculator<T> {
         // Aggregate transactions by category
         let mut category_aggregation: HashMap<String, (Decimal, u32)> = HashMap::new();
 
+        let base_currency_enum = match Currency::from_code(base_currency) {
+            Ok(c) => c,
+            Err(_) => Currency::USD,
+        };
+
         for transaction in &transactions {
             if let Some(amount) = self.get_transaction_amount_for_breakdown(
                 transaction,
                 &selected_account_map,
                 &breakdown_type,
+                &base_currency_enum,
             ) {
                 let category = transaction.category
                     .as_ref()
@@ -219,10 +230,26 @@ impl<T: DataSource> CategoryBreakdownCalculator<T> {
         transaction: &Transaction,
         selected_accounts: &HashMap<i64, &Account>,
         breakdown_type: &BreakdownType,
+        base_currency: &Currency,
     ) -> Option<Decimal> {
         let mut amount = Decimal::ZERO;
         let mut is_expense = false;
         let mut is_income = false;
+
+        // Convert transaction amount to base currency if needed
+        let transaction_currency = match Currency::from_code(&transaction.currency_code) {
+            Ok(c) => c,
+            Err(_) => Currency::USD, // Fallback
+        };
+
+        let transaction_amount = if &transaction_currency == base_currency {
+            transaction.amount.abs()
+        } else {
+            match self.currency_converter.convert(transaction.amount.abs(), &transaction_currency, base_currency) {
+                Ok(converted) => converted,
+                Err(_) => transaction.amount.abs(), // Fallback to 1:1 if conversion fails
+            }
+        };
 
         // Check source account (money leaving)
         if let Some(source_id) = transaction.source_account_id {
@@ -230,12 +257,12 @@ impl<T: DataSource> CategoryBreakdownCalculator<T> {
                 match source_account.account_type {
                     AccountType::Asset => {
                         // Money leaving asset account is an expense
-                        amount = transaction.amount.abs();
+                        amount = transaction_amount;
                         is_expense = true;
                     }
                     AccountType::Revenue => {
                         // Money leaving revenue account (refund/return) reduces income
-                        amount = transaction.amount.abs();
+                        amount = transaction_amount;
                         is_income = true;
                     }
                     _ => {}
@@ -249,12 +276,12 @@ impl<T: DataSource> CategoryBreakdownCalculator<T> {
                 match dest_account.account_type {
                     AccountType::Asset => {
                         // Money entering asset account is income
-                        amount = transaction.amount.abs();
+                        amount = transaction_amount;
                         is_income = true;
                     }
                     AccountType::Expense => {
                         // Money entering expense account is an expense
-                        amount = transaction.amount.abs();
+                        amount = transaction_amount;
                         is_expense = true;
                     }
                     _ => {}

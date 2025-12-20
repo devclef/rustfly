@@ -1,6 +1,12 @@
 import React, { useState, useMemo, Suspense, lazy } from 'react';
 import { useAppState } from '../hooks/useAppState';
-import { usePerformance, useAsyncPerformance } from '../hooks/usePerformance';
+import { usePerformance } from '../hooks/usePerformance';
+import {
+  useNetWorthChart,
+  useIncomeExpensesChart,
+  useCategoryBreakdownChart,
+  useBalanceHistoryChart
+} from '../hooks/useChartData';
 import ProgressIndicator from '../components/Layout/ProgressIndicator';
 import ErrorBoundary from '../components/Layout/ErrorBoundary';
 
@@ -15,7 +21,6 @@ type ReportType = 'networth' | 'income-expenses' | 'categories' | 'balance-histo
 const Reports: React.FC = () => {
   const { selectedAccounts, dateRange, baseCurrency } = useAppState();
   const [activeReport, setActiveReport] = useState<ReportType>('networth');
-  const [isLoading, setIsLoading] = useState(false);
 
   // Performance monitoring
   const { metrics } = usePerformance({
@@ -24,19 +29,28 @@ const Reports: React.FC = () => {
     logToConsole: import.meta.env.DEV,
   });
 
-  const { measureAsync } = useAsyncPerformance();
+  // Fetch data for all reports using hooks
+  const netWorth = useNetWorthChart({ selectedAccounts, dateRange, baseCurrency });
+  const incomeExpenses = useIncomeExpensesChart({ selectedAccounts, dateRange, baseCurrency });
+  const categoryBreakdown = useCategoryBreakdownChart({ selectedAccounts, dateRange, baseCurrency });
+  const balanceHistory = useBalanceHistoryChart({ selectedAccounts, dateRange, baseCurrency });
 
-  // Only load data for the active report to improve performance
-  const loadReportData = async (reportType: ReportType) => {
-    setIsLoading(true);
-    try {
-      await measureAsync(`load-${reportType}-data`, async () => {
-        // Simulate API call delay for demonstration
-        await new Promise(resolve => setTimeout(resolve, 500));
-        return { data: [] }; // Placeholder
-      });
-    } finally {
-      setIsLoading(false);
+  const isLoading = useMemo(() => {
+    switch (activeReport) {
+      case 'networth': return netWorth.loading;
+      case 'income-expenses': return incomeExpenses.loading;
+      case 'categories': return categoryBreakdown.loading;
+      case 'balance-history': return balanceHistory.loading;
+      default: return false;
+    }
+  }, [activeReport, netWorth.loading, incomeExpenses.loading, categoryBreakdown.loading, balanceHistory.loading]);
+
+  const refreshData = async () => {
+    switch (activeReport) {
+      case 'networth': await netWorth.refresh(); break;
+      case 'income-expenses': await incomeExpenses.refresh(); break;
+      case 'categories': await categoryBreakdown.refresh(); break;
+      case 'balance-history': await balanceHistory.refresh(); break;
     }
   };
 
@@ -69,8 +83,7 @@ const Reports: React.FC = () => {
 
   // Memoized chart renderer with lazy loading and error boundaries
   const renderChart = useMemo(() => {
-    const chartProps = {
-      data: [], // Placeholder - would come from actual data hooks
+    const commonProps = {
       baseCurrency,
       height: 500,
       className: "w-full",
@@ -79,15 +92,15 @@ const Reports: React.FC = () => {
     const ChartComponent = () => {
       switch (activeReport) {
         case 'networth':
-          return <NetWorthChart {...chartProps} />;
+          return <NetWorthChart data={netWorth.data} {...commonProps} />;
         case 'income-expenses':
-          return <IncomeExpensesChart data={{ income: [], expenses: [] }} baseCurrency={baseCurrency} height={400} className="w-full" />;
+          return <IncomeExpensesChart data={incomeExpenses.data} baseCurrency={baseCurrency} height={400} className="w-full" />;
         case 'categories':
-          return <CategoryBreakdownChart data={[]} baseCurrency={baseCurrency} height={400} className="w-full" showTable={true} />;
+          return <CategoryBreakdownChart data={categoryBreakdown.data} baseCurrency={baseCurrency} height={400} className="w-full" showTable={true} />;
         case 'balance-history':
-          return <BalanceHistoryChart data={[]} baseCurrency={baseCurrency} height={400} className="w-full" />;
+          return <BalanceHistoryChart data={balanceHistory.data} baseCurrency={baseCurrency} height={400} className="w-full" />;
         default:
-          return <NetWorthChart {...chartProps} />;
+          return <NetWorthChart data={netWorth.data} {...commonProps} />;
       }
     };
 
@@ -116,13 +129,12 @@ const Reports: React.FC = () => {
         </Suspense>
       </ErrorBoundary>
     );
-  }, [activeReport, baseCurrency]);
+  }, [activeReport, baseCurrency, netWorth.data, incomeExpenses.data, categoryBreakdown.data, balanceHistory.data]);
 
-  const handleReportChange = async (reportType: ReportType) => {
+  const handleReportChange = (reportType: ReportType) => {
     if (reportType === activeReport) return;
     
     setActiveReport(reportType);
-    await loadReportData(reportType);
   };
 
   return (
@@ -169,7 +181,7 @@ const Reports: React.FC = () => {
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-4">
             <button
-              onClick={() => loadReportData(activeReport)}
+              onClick={refreshData}
               disabled={isLoading}
               className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
             >
@@ -194,7 +206,7 @@ const Reports: React.FC = () => {
 
             {import.meta.env.DEV && (
               <div className="text-xs text-gray-500 bg-gray-100 px-2 py-1 rounded">
-                Renders: {metrics.rerenders} | 
+                Renders: {metrics.rerenders} |
                 Time: {metrics.renderTime.toFixed(1)}ms
                 {metrics.memoryUsage && ` | Memory: ${(metrics.memoryUsage / 1024 / 1024).toFixed(1)}MB`}
               </div>

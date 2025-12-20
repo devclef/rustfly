@@ -123,10 +123,10 @@ impl DataSource for ApiDataSource {
                 // For now, return current balance as approximation
                 // In a real implementation, you'd calculate historical balance
                 balances.push((account.id, account.current_balance));
-                
+
                 warn!(
-                    "Using current balance as approximation for historical balance at {} for account {}",
-                    date, account.id
+                    "Using current balance as approximation for historical balance of {} at {} for account {}",
+                    account.current_balance, date, account.id
                 );
             }
         }
@@ -145,7 +145,7 @@ impl HealthCheckableDataSource for ApiDataSource {
             }
             Err(e) => {
                 error!("API data source health check failed: {}", e);
-                
+
                 // For API, we consider any connection failure as unavailable
                 // since we don't have the same granular health checks as database
                 DataSourceHealth::Unavailable
@@ -174,10 +174,10 @@ impl HealthCheckableDataSource for ApiDataSource {
                 "request_timeout_seconds": self.config.request_timeout_seconds,
                 "max_retries": self.config.max_retries,
             },
-            "error": if health_result.is_err() { 
-                Some(health_result.unwrap_err().to_string()) 
-            } else { 
-                None 
+            "error": if health_result.is_err() {
+                Some(health_result.unwrap_err().to_string())
+            } else {
+                None
             }
         }))
     }

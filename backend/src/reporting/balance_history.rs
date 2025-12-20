@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use crate::data_source::traits::DataSource;
+use shared::currency::{Currency, CurrencyConverter};
 use shared::{Account, AccountType, DateRange, Transaction, ValidationError};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,11 +74,15 @@ pub struct BalanceChangeAnalysis {
 
 pub struct BalanceHistoryCalculator<T: DataSource> {
     data_source: T,
+    currency_converter: CurrencyConverter,
 }
 
 impl<T: DataSource> BalanceHistoryCalculator<T> {
     pub fn new(data_source: T) -> Self {
-        Self { data_source }
+        Self {
+            data_source,
+            currency_converter: CurrencyConverter::new(),
+        }
     }
 
     /// Generate balance history report for selected accounts over a date range
@@ -97,7 +102,7 @@ impl<T: DataSource> BalanceHistoryCalculator<T> {
         // Get accounts and transactions
         let accounts = self.data_source.get_accounts().await
             .map_err(|e| ValidationError::DataSourceError(e.to_string()))?;
-        
+
         let transactions = self.data_source.get_transactions(
             selected_accounts,
             date_range.start,
@@ -116,6 +121,11 @@ impl<T: DataSource> BalanceHistoryCalculator<T> {
             return Err(ValidationError::NoAccountsSelected);
         }
 
+        let base_currency_enum = match Currency::from_code(base_currency) {
+            Ok(c) => c,
+            Err(_) => Currency::USD,
+        };
+
         // Generate balance history for each account
         let mut account_histories = Vec::new();
         let mut combined_daily_balances: HashMap<NaiveDate, Decimal> = HashMap::new();
@@ -126,6 +136,7 @@ impl<T: DataSource> BalanceHistoryCalculator<T> {
                 account,
                 &transactions,
                 date_range,
+                &base_currency_enum,
             ).await?;
 
             // Add to combined balances
@@ -169,6 +180,7 @@ impl<T: DataSource> BalanceHistoryCalculator<T> {
         account: &Account,
         all_transactions: &[Transaction],
         date_range: &DateRange,
+        base_currency: &Currency,
     ) -> Result<AccountBalanceHistory, ValidationError> {
         // Filter transactions for this account
         let account_transactions: Vec<&Transaction> = all_transactions
@@ -182,10 +194,26 @@ impl<T: DataSource> BalanceHistoryCalculator<T> {
         let mut daily_balances: HashMap<NaiveDate, Decimal> = HashMap::new();
         let mut running_balance = account.current_balance;
 
+        // Account currency
+        let account_currency = match Currency::from_code(&account.currency_code) {
+            Ok(c) => c,
+            Err(_) => Currency::USD,
+        };
+
         // Generate all dates in range
         let mut current_date = date_range.end;
         while current_date >= date_range.start {
-            daily_balances.insert(current_date, running_balance);
+            // Convert current running balance to base currency
+            let converted_balance = if &account_currency == base_currency {
+                running_balance
+            } else {
+                match self.currency_converter.convert(running_balance, &account_currency, base_currency) {
+                    Ok(converted) => converted,
+                    Err(_) => running_balance, // Fallback to 1:1 if conversion fails
+                }
+            };
+
+            daily_balances.insert(current_date, converted_balance);
 
             // Apply transactions for this date (in reverse)
             for transaction in account_transactions.iter().rev() {
@@ -210,7 +238,7 @@ impl<T: DataSource> BalanceHistoryCalculator<T> {
             balance_data
                 .into_iter()
                 .map(|(date, balance)| {
-                    let point = BalancePoint::new(date, balance, account.currency_code.clone(), previous_balance);
+                    let point = BalancePoint::new(date, balance, base_currency.code(), previous_balance);
                     previous_balance = Some(balance);
                     point
                 })
@@ -221,7 +249,7 @@ impl<T: DataSource> BalanceHistoryCalculator<T> {
             account_id,
             account_name: account.name.clone(),
             balance_points,
-            currency_code: account.currency_code.clone(),
+            currency_code: base_currency.code(),
             date_range: date_range.clone(),
         })
     }

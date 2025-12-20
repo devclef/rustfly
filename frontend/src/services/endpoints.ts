@@ -32,9 +32,14 @@ export const reportsApi = {
     baseCurrency?: string;
   }): Promise<ApiResponse<NetWorthPoint[]>> =>
     apiRequest<NetWorthPoint[]>({
-      method: 'POST',
+      method: 'GET',
       url: '/reports/networth',
-      data: config,
+      params: {
+        accounts: config.selectedAccounts.join(','),
+        start_date: config.dateRange.start,
+        end_date: config.dateRange.end,
+        currency: config.baseCurrency,
+      },
     }),
 
   // Get income vs expenses report
@@ -47,9 +52,14 @@ export const reportsApi = {
     expenses: { date: string; amount: number }[];
   }>> =>
     apiRequest({
-      method: 'POST',
+      method: 'GET',
       url: '/reports/income-expenses',
-      data: config,
+      params: {
+        accounts: config.selectedAccounts.join(','),
+        start_date: config.dateRange.start,
+        end_date: config.dateRange.end,
+        currency: config.baseCurrency,
+      },
     }),
 
   // Get category breakdown report
@@ -61,9 +71,14 @@ export const reportsApi = {
     categories: { name: string; amount: number; percentage: number }[];
   }>> =>
     apiRequest({
-      method: 'POST',
+      method: 'GET',
       url: '/reports/categories',
-      data: config,
+      params: {
+        accounts: config.selectedAccounts.join(','),
+        start_date: config.dateRange.start,
+        end_date: config.dateRange.end,
+        currency: config.baseCurrency,
+      },
     }),
 
   // Get balance history report
@@ -75,9 +90,14 @@ export const reportsApi = {
     accounts: { id: number; name: string; history: { date: string; balance: number }[] }[];
   }>> =>
     apiRequest({
-      method: 'POST',
+      method: 'GET',
       url: '/reports/balance-history',
-      data: config,
+      params: {
+        accounts: config.selectedAccounts.join(','),
+        start_date: config.dateRange.start,
+        end_date: config.dateRange.end,
+        currency: config.baseCurrency,
+      },
     }),
 };
 

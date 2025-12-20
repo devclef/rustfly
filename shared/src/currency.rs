@@ -130,6 +130,12 @@ impl CurrencyConverter {
         converter.add_fallback_rate(Currency::GBP, Currency::USD, Decimal::new(125, 2)); // 1.25
         converter.add_fallback_rate(Currency::CAD, Currency::USD, Decimal::new(75, 2));  // 0.75
         converter.add_fallback_rate(Currency::AUD, Currency::USD, Decimal::new(67, 2));  // 0.67
+        converter.add_fallback_rate(Currency::SEK, Currency::USD, Decimal::new(95, 3));  // 0.095
+        converter.add_fallback_rate(Currency::SEK, Currency::EUR, Decimal::new(88, 3));  // 0.088
+        converter.add_fallback_rate(Currency::JPY, Currency::USD, Decimal::new(65, 4));  // 0.0065
+        converter.add_fallback_rate(Currency::CNY, Currency::USD, Decimal::new(14, 2));  // 0.14
+        converter.add_fallback_rate(Currency::CHF, Currency::USD, Decimal::new(115, 2)); // 1.15
+        converter.add_fallback_rate(Currency::NZD, Currency::USD, Decimal::new(60, 2));  // 0.60
 
         converter
     }
@@ -218,7 +224,7 @@ impl CurrencyConverter {
         }
 
         let key = (from_currency.clone(), to_currency.clone());
-        
+
         // Try current rate first
         if let Some(rate_info) = self.rates.get(&key) {
             if !rate_info.is_expired(self.max_rate_age_hours) {

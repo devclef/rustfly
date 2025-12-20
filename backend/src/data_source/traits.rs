@@ -39,6 +39,46 @@ pub trait DataSource: Send + Sync {
     ) -> Result<Vec<(i64, Decimal)>>;
 }
 
+#[async_trait]
+impl DataSource for std::sync::Arc<dyn DataSource> {
+    async fn test_connection(&self) -> Result<()> {
+        (**self).test_connection().await
+    }
+
+    fn source_name(&self) -> &'static str {
+        (**self).source_name()
+    }
+
+    async fn is_available(&self) -> bool {
+        (**self).is_available().await
+    }
+
+    async fn get_accounts(&self) -> Result<Vec<Account>> {
+        (**self).get_accounts().await
+    }
+
+    async fn get_accounts_by_ids(&self, account_ids: &[i64]) -> Result<Vec<Account>> {
+        (**self).get_accounts_by_ids(account_ids).await
+    }
+
+    async fn get_transactions(
+        &self,
+        account_ids: &[i64],
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+    ) -> Result<Vec<Transaction>> {
+        (**self).get_transactions(account_ids, start_date, end_date).await
+    }
+
+    async fn get_account_balances_at_date(
+        &self,
+        account_ids: &[i64],
+        date: NaiveDate,
+    ) -> Result<Vec<(i64, Decimal)>> {
+        (**self).get_account_balances_at_date(account_ids, date).await
+    }
+}
+
 /// Health status of a data source
 #[derive(Debug, Clone, PartialEq)]
 pub enum DataSourceHealth {
@@ -111,7 +151,7 @@ mod tests {
         assert_eq!(DataSourceHealth::Healthy, DataSourceHealth::Healthy);
         assert_eq!(DataSourceHealth::Degraded, DataSourceHealth::Degraded);
         assert_eq!(DataSourceHealth::Unavailable, DataSourceHealth::Unavailable);
-        
+
         assert_ne!(DataSourceHealth::Healthy, DataSourceHealth::Degraded);
         assert_ne!(DataSourceHealth::Degraded, DataSourceHealth::Unavailable);
     }

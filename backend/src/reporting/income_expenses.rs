@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use crate::data_source::traits::DataSource;
+use shared::currency::{Currency, CurrencyConverter};
 use shared::{Account, AccountType, DateRange, Transaction, ValidationError};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,11 +63,15 @@ pub enum TrendDirection {
 
 pub struct IncomeExpensesCalculator<T: DataSource> {
     data_source: T,
+    currency_converter: CurrencyConverter,
 }
 
 impl<T: DataSource> IncomeExpensesCalculator<T> {
     pub fn new(data_source: T) -> Self {
-        Self { data_source }
+        Self {
+            data_source,
+            currency_converter: CurrencyConverter::new(),
+        }
     }
 
     /// Generate income vs expenses report for selected accounts over a date range
@@ -86,7 +91,7 @@ impl<T: DataSource> IncomeExpensesCalculator<T> {
         // Get accounts and transactions
         let accounts = self.data_source.get_accounts().await
             .map_err(|e| ValidationError::DataSourceError(e.to_string()))?;
-        
+
         let transactions = self.data_source.get_transactions(
             selected_accounts,
             date_range.start,
@@ -110,6 +115,11 @@ impl<T: DataSource> IncomeExpensesCalculator<T> {
         let mut total_income = Decimal::ZERO;
         let mut total_expenses = Decimal::ZERO;
 
+        let base_currency_enum = match Currency::from_code(base_currency) {
+            Ok(c) => c,
+            Err(_) => Currency::USD,
+        };
+
         for transaction in &transactions {
             let month_start = NaiveDate::from_ymd_opt(
                 transaction.date.year(),
@@ -120,6 +130,7 @@ impl<T: DataSource> IncomeExpensesCalculator<T> {
             let (income_delta, expense_delta) = self.categorize_transaction(
                 transaction,
                 &selected_account_map,
+                &base_currency_enum,
             );
 
             let entry = monthly_data.entry(month_start).or_insert((Decimal::ZERO, Decimal::ZERO));
@@ -196,9 +207,25 @@ impl<T: DataSource> IncomeExpensesCalculator<T> {
         &self,
         transaction: &Transaction,
         selected_accounts: &HashMap<i64, &Account>,
+        base_currency: &Currency,
     ) -> (Decimal, Decimal) {
         let mut income = Decimal::ZERO;
         let mut expense = Decimal::ZERO;
+
+        // Convert transaction amount to base currency if needed
+        let transaction_currency = match Currency::from_code(&transaction.currency_code) {
+            Ok(c) => c,
+            Err(_) => Currency::USD, // Fallback
+        };
+
+        let amount = if &transaction_currency == base_currency {
+            transaction.amount.abs()
+        } else {
+            match self.currency_converter.convert(transaction.amount.abs(), &transaction_currency, base_currency) {
+                Ok(converted) => converted,
+                Err(_) => transaction.amount.abs(), // Fallback to 1:1 if conversion fails
+            }
+        };
 
         // Check source account (money leaving)
         if let Some(source_id) = transaction.source_account_id {
@@ -206,11 +233,11 @@ impl<T: DataSource> IncomeExpensesCalculator<T> {
                 match source_account.account_type {
                     AccountType::Asset => {
                         // Money leaving asset account is an expense
-                        expense += transaction.amount.abs();
+                        expense += amount;
                     }
                     AccountType::Revenue => {
                         // Money leaving revenue account (refund/return) reduces income
-                        income -= transaction.amount.abs();
+                        income -= amount;
                     }
                     _ => {}
                 }
@@ -223,11 +250,11 @@ impl<T: DataSource> IncomeExpensesCalculator<T> {
                 match dest_account.account_type {
                     AccountType::Asset => {
                         // Money entering asset account is income
-                        income += transaction.amount.abs();
+                        income += amount;
                     }
                     AccountType::Expense => {
                         // Money entering expense account is an expense
-                        expense += transaction.amount.abs();
+                        expense += amount;
                     }
                     _ => {}
                 }

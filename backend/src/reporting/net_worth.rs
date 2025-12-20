@@ -2,6 +2,7 @@ use anyhow::Result;
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use std::collections::HashMap;
+use tracing::warn;
 use shared::{Account, AccountType, NetWorthPoint, Transaction};
 use shared::currency::{Currency, CurrencyConverter};
 use shared::errors::AppError;
@@ -42,7 +43,7 @@ impl<T: DataSource> NetWorthCalculator<T> {
         // Get filtered accounts
         let accounts = self.data_source.get_accounts().await?;
         let filtered_accounts = account_filter.filter_accounts(&accounts);
-        
+
         // Only include accounts that contribute to net worth
         let net_worth_accounts: Vec<&Account> = filtered_accounts
             .into_iter()
@@ -59,7 +60,7 @@ impl<T: DataSource> NetWorthCalculator<T> {
         }
 
         let account_ids: Vec<i64> = net_worth_accounts.iter().map(|a| a.id).collect();
-        
+
         // Get account balances at the specified date
         let balances = self.data_source
             .get_account_balances_at_date(&account_ids, date)
@@ -73,10 +74,16 @@ impl<T: DataSource> NetWorthCalculator<T> {
         for (account_id, balance) in balances {
             if let Some(account) = net_worth_accounts.iter().find(|a| a.id == account_id) {
                 let account_currency = Currency::from_code(&account.currency_code)?;
-                
+
                 // Convert balance to base currency
-                let converted_balance = self.currency_converter
-                    .convert(balance, &account_currency, &base_currency_enum)?;
+                let converted_balance = match self.currency_converter
+                    .convert(balance, &account_currency, &base_currency_enum) {
+                        Ok(converted) => converted,
+                        Err(e) => {
+                            warn!("Currency conversion failed for account {}: {}. Using 1:1 fallback.", account_id, e);
+                            balance
+                        }
+                    };
 
                 // For liability accounts, subtract from net worth (they reduce net worth)
                 let contribution = match account.account_type {

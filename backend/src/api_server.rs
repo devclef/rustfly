@@ -21,7 +21,12 @@ use tower_http::{
 use tracing::{info, error, warn};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
-use shared::Account;
+use crate::reporting::{
+    NetWorthCalculator, AccountFilter, DateRangeFilter, TimePeriod,
+    IncomeExpensesCalculator, CategoryBreakdownCalculator, BreakdownType,
+    BalanceHistoryCalculator,
+};
+use shared::{Account, DateRange};
 
 use crate::{get_health_status, MetricsCollector, metrics_middleware, correlation_id_middleware, security_headers_middleware, input_validation_middleware, rate_limit_middleware, request_size_limit_middleware};
 use crate::middleware::MiddlewareRateLimiter;
@@ -511,41 +516,24 @@ async fn get_networth_report(
 
     state.metrics.increment_report_generation();
 
-    // Use placeholder if no accounts selected or not configured
-    if account_ids.is_empty() {
-        return Ok(Json(ApiResponse {
-            success: true,
-            message: Some("Please select accounts for the report".to_string()),
-            data: json!({
-                "report_type": "networth",
-                "request_parameters": {
-                    "start_date": start_date,
-                    "end_date": end_date,
-                    "account_ids": account_ids,
-                    "currency": currency,
-                },
-                "data_points": []
-            }),
-        }));
-    }
+    // Use proper calculator for net worth report
+    let calculator = NetWorthCalculator::new(state.data_source.clone());
+    let date_range = DateRange::new(start_date, end_date).map_err(|_| StatusCode::BAD_REQUEST)?;
 
-    // Attempt to get real data points (simplified for now)
-    let mut data_points = Vec::new();
-    let balances = state.data_source.get_account_balances_at_date(&account_ids, end_date).await
+    // We want daily granularity for the time series
+    let date_range_filter = DateRangeFilter::new(date_range, TimePeriod::Daily)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    // Select specific accounts
+    let account_selection = crate::reporting::AccountSelection::with_accounts(&account_ids);
+    let account_filter = AccountFilter::with_selection(account_selection)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let data_points = calculator.calculate_net_worth_time_series(&date_range_filter, &account_filter, &currency).await
         .map_err(|e| {
-            error!("Failed to fetch balances: {}", e);
+            error!("Failed to calculate net worth time series: {}", e);
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
-
-    let total_value: Decimal = balances.iter().map(|(_, b)| b).sum();
-    let account_breakdown: HashMap<i64, Decimal> = balances.into_iter().collect();
-
-    data_points.push(json!({
-        "date": end_date.to_string(),
-        "value": total_value,
-        "account_breakdown": account_breakdown,
-        "currency_code": currency
-    }));
 
     Ok(Json(ApiResponse {
         success: true,
@@ -602,33 +590,20 @@ async fn get_income_expenses_report(
         }));
     }
 
-    let transactions = state.data_source.get_transactions(&account_ids, start_date, end_date).await
+    let currency = params.base.currency.clone().unwrap_or_else(|| "USD".to_string());
+    let date_range = DateRange::new(start_date, end_date).map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    let calculator = IncomeExpensesCalculator::new(state.data_source.clone());
+    let report = calculator.generate_report(&account_ids, &date_range, &currency).await
         .map_err(|e| {
-            error!("Failed to fetch transactions: {}", e);
+            error!("Failed to generate income/expenses report: {}", e);
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
-
-    // Basic aggregation
-    let mut income = 0.0;
-    let mut expenses = 0.0;
-
-    for tx in transactions {
-        let amount: f64 = tx.amount.try_into().unwrap_or(0.0);
-        if amount > 0.0 {
-            income += amount;
-        } else {
-            expenses += amount.abs();
-        }
-    }
 
     Ok(Json(ApiResponse {
         success: true,
         message: Some("Income/Expenses report generated".to_string()),
-        data: json!({
-            "income": [{"date": end_date.to_string(), "amount": income}],
-            "expenses": [{"date": end_date.to_string(), "amount": expenses}],
-            "net": income - expenses
-        }),
+        data: json!(report),
     }))
 }
 
@@ -671,40 +646,26 @@ async fn get_categories_report(
         }));
     }
 
-    let transactions = state.data_source.get_transactions(&account_ids, start_date, end_date).await
+    let currency = params.base.currency.clone().unwrap_or_else(|| "USD".to_string());
+    let date_range = DateRange::new(start_date, end_date).map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    let breakdown_type = match params.breakdown_type.as_deref() {
+        Some("income") => BreakdownType::Income,
+        Some("both") => BreakdownType::Both,
+        _ => BreakdownType::Expenses,
+    };
+
+    let calculator = CategoryBreakdownCalculator::new(state.data_source.clone());
+    let report = calculator.generate_report(&account_ids, &date_range, &currency, breakdown_type).await
         .map_err(|e| {
-            error!("Failed to fetch transactions: {}", e);
+            error!("Failed to generate category breakdown report: {}", e);
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
 
-    // Basic category aggregation
-    let mut categories: HashMap<String, f64> = HashMap::new();
-    let mut total = 0.0;
-
-    for tx in transactions {
-        let amount: f64 = tx.amount.try_into().unwrap_or(0.0);
-        if amount < 0.0 {
-            let cat = tx.category.unwrap_or_else(|| "Uncategorized".to_string());
-            *categories.entry(cat).or_insert(0.0) += amount.abs();
-            total += amount.abs();
-        }
-    }
-
-    let category_data: Vec<Value> = categories.into_iter().map(|(name, amount)| {
-        json!({
-            "name": name,
-            "amount": amount,
-            "percentage": if total > 0.0 { (amount / total) * 100.0 } else { 0.0 }
-        })
-    }).collect();
-
     Ok(Json(ApiResponse {
         success: true,
-        message: Some("Categories report generated".to_string()),
-        data: json!({
-            "categories": category_data,
-            "total_amount": total
-        }),
+        message: Some("Category breakdown report generated".to_string()),
+        data: json!(report),
     }))
 }
 
@@ -740,34 +701,26 @@ async fn get_balance_history_report(
         }));
     }
 
-    let balances = state.data_source.get_account_balances_at_date(&account_ids, end_date).await
+    let start_date = if let Some(ref d) = params.base.start_date {
+        NaiveDate::parse_from_str(d, "%Y-%m-%d").map_err(|_| StatusCode::BAD_REQUEST)?
+    } else {
+        chrono::Utc::now().date_naive() - chrono::Duration::days(30)
+    };
+
+    let currency = params.base.currency.clone().unwrap_or_else(|| "USD".to_string());
+    let date_range = DateRange::new(start_date, end_date).map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    let calculator = BalanceHistoryCalculator::new(state.data_source.clone());
+    let report = calculator.generate_report(&account_ids, &date_range, &currency).await
         .map_err(|e| {
-            error!("Failed to fetch balances: {}", e);
+            error!("Failed to generate balance history report: {}", e);
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
-
-    let mut account_histories = Vec::new();
-    for (id, balance) in balances {
-        account_histories.push(json!({
-            "account_id": id,
-            "account_name": format!("Account {}", id), // Placeholder name
-            "history": [
-                {
-                    "date": end_date.to_string(),
-                    "balance": balance,
-                    "change": 0.0
-                }
-            ]
-        }));
-    }
 
     Ok(Json(ApiResponse {
         success: true,
         message: Some("Balance history report generated".to_string()),
-        data: json!({
-            "currency": "USD",
-            "accounts": account_histories
-        }),
+        data: json!(report),
     }))
 }
 
