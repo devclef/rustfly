@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
-import { Account } from '@/types';
+import { Account, AccountType } from '@/types';
 import { accountsApi, configApi } from '@/services/endpoints';
+import { useAppState } from './useAppState';
 
 interface UseAccountSelectionReturn {
   accounts: Account[];
@@ -13,11 +14,13 @@ interface UseAccountSelectionReturn {
   loadSelection: () => Promise<void>;
 }
 
-const STORAGE_KEY = 'firefly-reporting-selected-accounts';
-
 export const useAccountSelection = (): UseAccountSelectionReturn => {
-  const [accounts, setAccounts] = useState<Account[]>([]);
-  const [selectedAccountIds, setSelectedAccountIds] = useState<number[]>([]);
+  const {
+    accounts,
+    setAccounts,
+    selectedAccounts: selectedAccountIds,
+    setSelectedAccounts: setSelectedAccountIds
+  } = useAppState();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -26,9 +29,9 @@ export const useAccountSelection = (): UseAccountSelectionReturn => {
     try {
       setLoading(true);
       setError(null);
-      
+
       const response = await accountsApi.getAccounts();
-      
+
       if (response.success) {
         setAccounts(response.data);
       } else {
@@ -39,31 +42,7 @@ export const useAccountSelection = (): UseAccountSelectionReturn => {
     } finally {
       setLoading(false);
     }
-  }, []);
-
-  // Load selection from local storage
-  const loadSelectionFromStorage = useCallback(() => {
-    try {
-      const stored = localStorage.getItem(STORAGE_KEY);
-      if (stored) {
-        const parsedIds = JSON.parse(stored);
-        if (Array.isArray(parsedIds)) {
-          setSelectedAccountIds(parsedIds);
-        }
-      }
-    } catch (err) {
-      console.warn('Failed to load account selection from storage:', err);
-    }
-  }, []);
-
-  // Save selection to local storage
-  const saveSelectionToStorage = useCallback((ids: number[]) => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(ids));
-    } catch (err) {
-      console.warn('Failed to save account selection to storage:', err);
-    }
-  }, []);
+  }, [setAccounts]);
 
   // Load selection from server configuration
   const loadSelection = useCallback(async () => {
@@ -71,14 +50,11 @@ export const useAccountSelection = (): UseAccountSelectionReturn => {
       const response = await configApi.getConfig();
       if (response.success && response.data.selectedAccounts) {
         setSelectedAccountIds(response.data.selectedAccounts);
-        // Also save to local storage as backup
-        saveSelectionToStorage(response.data.selectedAccounts);
       }
     } catch (err) {
-      console.warn('Failed to load selection from server, using local storage');
-      loadSelectionFromStorage();
+      console.warn('Failed to load selection from server');
     }
-  }, [loadSelectionFromStorage, saveSelectionToStorage]);
+  }, [setSelectedAccountIds]);
 
   // Save selection to server configuration
   const saveSelection = useCallback(async () => {
@@ -86,50 +62,59 @@ export const useAccountSelection = (): UseAccountSelectionReturn => {
       await configApi.updateConfig({
         selectedAccounts: selectedAccountIds,
       });
-      // Also save to local storage as backup
-      saveSelectionToStorage(selectedAccountIds);
     } catch (err) {
-      console.warn('Failed to save selection to server, saved to local storage only');
-      saveSelectionToStorage(selectedAccountIds);
+      console.warn('Failed to save selection to server');
       throw err;
     }
-  }, [selectedAccountIds, saveSelectionToStorage]);
-
-  // Update selected account IDs with automatic local storage save
-  const updateSelectedAccountIds = useCallback((ids: number[]) => {
-    setSelectedAccountIds(ids);
-    saveSelectionToStorage(ids);
-  }, [saveSelectionToStorage]);
+  }, [selectedAccountIds]);
 
   // Initial load
   useEffect(() => {
     const initialize = async () => {
       await refreshAccounts();
-      await loadSelection();
+      // Load selection from server, but only if we don't already have one
+      // or if we want the server to be the source of truth
+      if (selectedAccountIds.length === 0) {
+        await loadSelection();
+      }
     };
-    
+
     initialize();
   }, [refreshAccounts, loadSelection]);
+
+  // Default select all asset accounts if nothing is selected
+  useEffect(() => {
+    if (accounts.length > 0 && selectedAccountIds.length === 0 && !loading) {
+      const assetAccountIds = accounts
+        .filter(acc => acc.account_type === AccountType.Asset)
+        .map(acc => acc.id);
+
+      if (assetAccountIds.length > 0) {
+        console.log('Default selecting all asset accounts');
+        setSelectedAccountIds(assetAccountIds);
+      }
+    }
+  }, [accounts, selectedAccountIds, loading, setSelectedAccountIds]);
 
   // Validate selected accounts against available accounts
   useEffect(() => {
     if (accounts.length > 0 && selectedAccountIds.length > 0) {
       const availableIds = new Set(accounts.map(acc => acc.id));
       const validIds = selectedAccountIds.filter(id => availableIds.has(id));
-      
+
       if (validIds.length !== selectedAccountIds.length) {
         console.warn('Some selected accounts are no longer available, updating selection');
-        updateSelectedAccountIds(validIds);
+        setSelectedAccountIds(validIds);
       }
     }
-  }, [accounts, selectedAccountIds, updateSelectedAccountIds]);
+  }, [accounts, selectedAccountIds, setSelectedAccountIds]);
 
   return {
     accounts,
     selectedAccountIds,
     loading,
     error,
-    setSelectedAccountIds: updateSelectedAccountIds,
+    setSelectedAccountIds,
     refreshAccounts,
     saveSelection,
     loadSelection,

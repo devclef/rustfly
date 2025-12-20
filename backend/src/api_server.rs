@@ -55,6 +55,7 @@ pub struct ReportQuery {
     /// End date for the report (YYYY-MM-DD format)
     pub end_date: Option<String>,
     /// Comma-separated list of account IDs to include
+    #[serde(alias = "accounts")]
     pub account_ids: Option<String>,
     /// Base currency for the report (3-letter code)
     pub currency: Option<String>,
@@ -500,7 +501,7 @@ async fn get_networth_report(
         chrono::Utc::now().date_naive()
     };
 
-    let currency = params.base.currency.unwrap_or_else(|| "USD".to_string());
+    let currency = params.base.currency.clone().unwrap_or_else(|| "USD".to_string());
 
     let account_ids = if let Some(ref ids_str) = params.base.account_ids {
         parse_account_ids(ids_str).map_err(|_| StatusCode::BAD_REQUEST)?
