@@ -78,8 +78,8 @@ docker-monitoring: ## Start with monitoring stack
 	docker-compose --profile monitoring up -d
 
 docker-test: ## Run tests in containers
-	docker-compose exec backend cargo test
-	docker-compose exec frontend npm test -- --run
+	docker-compose exec app cargo test
+	# Note: frontend tests would need node installed in the app container or run separately
 
 # Kubernetes commands
 k8s-deploy: ## Deploy to Kubernetes

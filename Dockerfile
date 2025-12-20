@@ -1,5 +1,14 @@
-# Multi-stage build for Rust backend
-FROM rust as builder
+# Multi-stage build for the entire application
+# Stage 1: Build the React frontend
+FROM node:22-alpine AS frontend-builder
+WORKDIR /app
+COPY frontend/package*.json ./
+RUN npm ci
+COPY frontend/ ./
+RUN npm run build
+
+# Stage 2: Build the Rust backend
+FROM rust:1.88 AS backend-builder
 
 # Install system dependencies for building
 RUN apt-get update && apt-get install -y \
@@ -28,16 +37,16 @@ RUN rm -rf backend/src shared/src
 COPY backend/src ./backend/src
 COPY shared/src ./shared/src
 
-# Touch main.rs to ensure it's rebuilt
-RUN touch backend/src/main.rs
+# Touch entry points to ensure they're rebuilt
+RUN touch backend/src/main.rs backend/src/lib.rs shared/src/lib.rs
 
 # Build for release
 RUN cargo build --release --bin firefly-reporting-backend
 
-# Runtime stage
+# Stage 3: Final runtime image
 FROM debian:bookworm-slim
 
-# Install runtime dependencies including curl for health checks
+# Install runtime dependencies
 RUN apt-get update && apt-get install -y \
     ca-certificates \
     libssl3 \
@@ -50,11 +59,15 @@ RUN useradd -r -s /bin/false -u 1001 appuser
 
 WORKDIR /app
 
-# Copy the binary from builder stage
-COPY --from=builder /app/target/release/firefly-reporting-backend /usr/local/bin/firefly-reporting-backend
+# Copy the binary from backend-builder
+COPY --from=backend-builder /app/target/release/firefly-reporting-backend /usr/local/bin/firefly-reporting-backend
 
-# Change ownership and make executable
-RUN chown appuser:appuser /usr/local/bin/firefly-reporting-backend && \
+# Copy the frontend build from frontend-builder
+COPY --from=frontend-builder /app/dist ./frontend/dist
+
+# Change ownership
+RUN chown -R appuser:appuser /app && \
+    chown appuser:appuser /usr/local/bin/firefly-reporting-backend && \
     chmod +x /usr/local/bin/firefly-reporting-backend
 
 # Switch to non-root user
@@ -62,13 +75,13 @@ USER appuser
 
 EXPOSE 8080
 
-# Health check with proper timeout and retries
+# Health check
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
     CMD curl -f http://localhost:8080/health/live || exit 1
 
-# Add labels for better container management
+# Labels
 LABEL maintainer="firefly-reporting-team" \
       version="0.1.0" \
-      description="Firefly III Reporting Backend Service"
+      description="Firefly III Reporting Unified Service"
 
 CMD ["firefly-reporting-backend"]

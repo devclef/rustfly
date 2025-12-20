@@ -135,8 +135,7 @@ firefly-reporting-app/
    ```
 
 2. Services will be available at:
-   - Frontend: http://localhost:3000
-   - Backend: http://localhost:8080
+   - Unified App: http://localhost:8080 (Serves both frontend and backend)
    - Redis: localhost:6379
    - PostgreSQL: localhost:5432
 

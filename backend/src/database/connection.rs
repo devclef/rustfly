@@ -1,7 +1,7 @@
-use sqlx::{Pool, Postgres, MySql, AnyPool, Any, Row};
+use sqlx::{AnyPool, Row};
 use std::time::Duration;
 use anyhow::{Result, Context};
-use tracing::{info, warn, error};
+use tracing::info;
 
 #[derive(Debug, Clone)]
 pub struct DatabaseConfig {
@@ -35,7 +35,7 @@ pub struct DatabasePool {
 impl DatabasePool {
     /// Create a new database connection pool
     pub async fn new(config: DatabaseConfig) -> Result<Self> {
-        info!("Creating database connection pool with URL: {}", 
+        info!("Creating database connection pool with URL: {}",
               mask_credentials(&config.url));
 
         let pool = sqlx::any::AnyPoolOptions::new()
@@ -66,7 +66,7 @@ impl DatabasePool {
     /// Test the database connection
     pub async fn test_connection(&self) -> Result<()> {
         info!("Testing database connection");
-        
+
         let row = sqlx::query("SELECT 1 as test")
             .fetch_one(&self.pool)
             .await
@@ -149,7 +149,7 @@ mod tests {
             idle: 2,
             max_connections: 10,
         };
-        
+
         assert_eq!(stats.active_connections(), 3);
         assert_eq!(stats.utilization_percent(), 50.0);
     }

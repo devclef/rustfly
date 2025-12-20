@@ -11,7 +11,7 @@ pub mod metrics;
 pub mod middleware;
 pub mod session;
 pub mod tls;
-// pub mod error_handling;
+pub mod error_handling;
 
 #[cfg(test)]
 mod integration_test;
@@ -27,7 +27,7 @@ pub use reporting::*;
 pub use api_server::*;
 pub use simple_server::*;
 pub use config::{
-    ConfigManager, 
+    ConfigManager,
     preferences::{PreferencesManager, UserPreferences},
     service::{ConfigService, ServiceStatus, ConnectionTestResults, ConnectionStatus},
     api_handlers::ConfigHandlers,
@@ -36,4 +36,4 @@ pub use metrics::*;
 pub use middleware::*;
 pub use session::*;
 pub use tls::*;
-// pub use error_handling::*;
+pub use error_handling::*;

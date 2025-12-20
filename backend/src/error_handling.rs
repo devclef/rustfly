@@ -15,37 +15,37 @@ use uuid::Uuid;
 pub enum AppError {
     #[error("Database error: {message}")]
     Database { message: String, source: Option<Box<dyn std::error::Error + Send + Sync>> },
-    
+
     #[error("API error: {message}")]
     Api { message: String, status_code: u16 },
-    
+
     #[error("Validation error: {message}")]
     Validation { message: String, field: Option<String> },
-    
+
     #[error("Authentication error: {message}")]
     Authentication { message: String },
-    
+
     #[error("Authorization error: {message}")]
     Authorization { message: String },
-    
+
     #[error("Configuration error: {message}")]
     Configuration { message: String },
-    
+
     #[error("Cache error: {message}")]
     Cache { message: String },
-    
+
     #[error("Network error: {message}")]
     Network { message: String },
-    
+
     #[error("Rate limit exceeded: {message}")]
     RateLimit { message: String, retry_after: Option<u64> },
-    
+
     #[error("Internal server error: {message}")]
     Internal { message: String, correlation_id: String },
-    
+
     #[error("Service unavailable: {message}")]
     ServiceUnavailable { message: String, service: String },
-    
+
     #[error("Timeout error: {message}")]
     Timeout { message: String, operation: String },
 }
@@ -58,7 +58,7 @@ impl AppError {
             source: None,
         }
     }
-    
+
     /// Create a database error with source
     pub fn database_with_source(
         message: impl Into<String>,
@@ -69,7 +69,7 @@ impl AppError {
             source: Some(source),
         }
     }
-    
+
     /// Create an API error
     pub fn api(message: impl Into<String>, status_code: u16) -> Self {
         Self::Api {
@@ -77,7 +77,7 @@ impl AppError {
             status_code,
         }
     }
-    
+
     /// Create a validation error
     pub fn validation(message: impl Into<String>) -> Self {
         Self::Validation {
@@ -85,7 +85,7 @@ impl AppError {
             field: None,
         }
     }
-    
+
     /// Create a validation error with field
     pub fn validation_field(message: impl Into<String>, field: impl Into<String>) -> Self {
         Self::Validation {
@@ -93,42 +93,42 @@ impl AppError {
             field: Some(field.into()),
         }
     }
-    
+
     /// Create an authentication error
     pub fn authentication(message: impl Into<String>) -> Self {
         Self::Authentication {
             message: message.into(),
         }
     }
-    
+
     /// Create an authorization error
     pub fn authorization(message: impl Into<String>) -> Self {
         Self::Authorization {
             message: message.into(),
         }
     }
-    
+
     /// Create a configuration error
     pub fn configuration(message: impl Into<String>) -> Self {
         Self::Configuration {
             message: message.into(),
         }
     }
-    
+
     /// Create a cache error
     pub fn cache(message: impl Into<String>) -> Self {
         Self::Cache {
             message: message.into(),
         }
     }
-    
+
     /// Create a network error
     pub fn network(message: impl Into<String>) -> Self {
         Self::Network {
             message: message.into(),
         }
     }
-    
+
     /// Create a rate limit error
     pub fn rate_limit(message: impl Into<String>, retry_after: Option<u64>) -> Self {
         Self::RateLimit {
@@ -136,7 +136,7 @@ impl AppError {
             retry_after,
         }
     }
-    
+
     /// Create an internal error
     pub fn internal(message: impl Into<String>) -> Self {
         Self::Internal {
@@ -144,7 +144,7 @@ impl AppError {
             correlation_id: Uuid::new_v4().to_string(),
         }
     }
-    
+
     /// Create a service unavailable error
     pub fn service_unavailable(message: impl Into<String>, service: impl Into<String>) -> Self {
         Self::ServiceUnavailable {
@@ -152,7 +152,7 @@ impl AppError {
             service: service.into(),
         }
     }
-    
+
     /// Create a timeout error
     pub fn timeout(message: impl Into<String>, operation: impl Into<String>) -> Self {
         Self::Timeout {
@@ -160,7 +160,7 @@ impl AppError {
             operation: operation.into(),
         }
     }
-    
+
     /// Get the HTTP status code for this error
     pub fn status_code(&self) -> StatusCode {
         match self {
@@ -180,7 +180,7 @@ impl AppError {
             AppError::Timeout { .. } => StatusCode::REQUEST_TIMEOUT,
         }
     }
-    
+
     /// Get the error code for this error
     pub fn error_code(&self) -> &'static str {
         match self {
@@ -198,7 +198,7 @@ impl AppError {
             AppError::Timeout { .. } => "TIMEOUT_ERROR",
         }
     }
-    
+
     /// Get suggested actions for this error
     pub fn suggested_actions(&self) -> Vec<String> {
         match self {
@@ -268,7 +268,7 @@ impl AppError {
             ],
         }
     }
-    
+
     /// Check if this error should be logged as an error (vs warning/info)
     pub fn should_log_as_error(&self) -> bool {
         matches!(
@@ -279,7 +279,7 @@ impl AppError {
                 | AppError::ServiceUnavailable { .. }
         )
     }
-    
+
     /// Check if this error contains sensitive information that should not be exposed
     pub fn contains_sensitive_info(&self) -> bool {
         matches!(
@@ -287,7 +287,7 @@ impl AppError {
             AppError::Database { .. } | AppError::Configuration { .. } | AppError::Internal { .. }
         )
     }
-    
+
     /// Get a sanitized message safe for client consumption
     pub fn client_message(&self) -> String {
         if self.contains_sensitive_info() {
@@ -338,14 +338,14 @@ impl From<anyhow::Error> for AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let status = self.status_code();
-        
+
         // Log the error appropriately
         if self.should_log_as_error() {
             error!("Application error: {} ({})", self, self.error_code());
         } else {
             warn!("Application warning: {} ({})", self, self.error_code());
         }
-        
+
         // Create error response
         let mut response_data = json!({
             "error_code": self.error_code(),
@@ -353,7 +353,7 @@ impl IntoResponse for AppError {
             "suggested_actions": self.suggested_actions(),
             "timestamp": chrono::Utc::now().to_rfc3339(),
         });
-        
+
         // Add additional fields for specific error types
         match &self {
             AppError::Validation { field, .. } => {
@@ -377,7 +377,7 @@ impl IntoResponse for AppError {
             }
             _ => {}
         }
-        
+
         (status, Json(response_data)).into_response()
     }
 }
@@ -392,15 +392,12 @@ pub async fn error_handling_middleware(
         .headers()
         .get("x-correlation-id")
         .and_then(|h| h.to_str().ok())
-        .unwrap_or_else(|| {
-            let id = Uuid::new_v4().to_string();
-            id.as_str()
-        })
-        .to_string();
-    
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
     // Process the request
     let response = next.run(request).await;
-    
+
     // Log based on response status
     match response.status() {
         status if status.is_success() => {
@@ -414,7 +411,7 @@ pub async fn error_handling_middleware(
         }
         _ => {}
     }
-    
+
     response
 }
 
@@ -429,12 +426,12 @@ impl GracefulDegradation {
             "database",
         )
     }
-    
+
     /// Handle cache unavailability
     pub fn handle_cache_unavailable() -> AppError {
         AppError::cache("Cache is unavailable. Performance may be reduced.")
     }
-    
+
     /// Handle API unavailability
     pub fn handle_api_unavailable(api_name: &str) -> AppError {
         AppError::service_unavailable(
@@ -442,22 +439,22 @@ impl GracefulDegradation {
             api_name,
         )
     }
-    
+
     /// Provide fallback data when primary data source fails
     pub fn provide_fallback_data<T: Default>() -> T {
         warn!("Using fallback data due to primary data source failure");
         T::default()
     }
-    
+
     /// Check if a service should be considered healthy for graceful degradation
-    pub fn is_service_healthy(service_name: &str, error_count: u32, time_window_minutes: u32) -> bool {
+    pub fn is_service_healthy(service_name: &str, error_count: u32, _time_window_minutes: u32) -> bool {
         let threshold = match service_name {
             "database" => 5,  // Allow 5 errors per window for database
             "cache" => 10,    // Allow 10 errors per window for cache (less critical)
             "api" => 3,       // Allow 3 errors per window for external APIs
             _ => 5,           // Default threshold
         };
-        
+
         error_count < threshold
     }
 }
@@ -473,22 +470,22 @@ impl ErrorMetrics {
             error_counts: HashMap::new(),
         }
     }
-    
+
     /// Record an error occurrence
     pub fn record_error(&mut self, error_code: &str) {
         *self.error_counts.entry(error_code.to_string()).or_insert(0) += 1;
     }
-    
+
     /// Get error count for a specific error type
     pub fn get_error_count(&self, error_code: &str) -> u32 {
         self.error_counts.get(error_code).copied().unwrap_or(0)
     }
-    
+
     /// Get all error counts
     pub fn get_all_error_counts(&self) -> &HashMap<String, u32> {
         &self.error_counts
     }
-    
+
     /// Reset error counts
     pub fn reset(&mut self) {
         self.error_counts.clear();
@@ -504,7 +501,7 @@ impl Default for ErrorMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
-    
+
     #[test]
     fn test_app_error_creation() {
         let error = AppError::validation("Invalid input");
@@ -512,7 +509,7 @@ mod tests {
         assert_eq!(error.error_code(), "VALIDATION_ERROR");
         assert!(!error.should_log_as_error());
     }
-    
+
     #[test]
     fn test_app_error_with_field() {
         let error = AppError::validation_field("Invalid email", "email");
@@ -523,43 +520,43 @@ mod tests {
             _ => panic!("Expected validation error"),
         }
     }
-    
+
     #[test]
     fn test_sensitive_info_detection() {
         let db_error = AppError::database("Connection failed");
         let validation_error = AppError::validation("Invalid input");
-        
+
         assert!(db_error.contains_sensitive_info());
         assert!(!validation_error.contains_sensitive_info());
     }
-    
+
     #[test]
     fn test_client_message_sanitization() {
         let db_error = AppError::database("Connection string: postgres://user:pass@host/db");
         let client_message = db_error.client_message();
-        
+
         assert_eq!(client_message, "A database error occurred");
         assert!(!client_message.contains("postgres://"));
     }
-    
+
     #[test]
     fn test_error_metrics() {
         let mut metrics = ErrorMetrics::new();
-        
+
         metrics.record_error("VALIDATION_ERROR");
         metrics.record_error("VALIDATION_ERROR");
         metrics.record_error("DATABASE_ERROR");
-        
+
         assert_eq!(metrics.get_error_count("VALIDATION_ERROR"), 2);
         assert_eq!(metrics.get_error_count("DATABASE_ERROR"), 1);
         assert_eq!(metrics.get_error_count("UNKNOWN_ERROR"), 0);
     }
-    
+
     #[test]
     fn test_graceful_degradation() {
         assert!(GracefulDegradation::is_service_healthy("database", 3, 5));
         assert!(!GracefulDegradation::is_service_healthy("database", 6, 5));
-        
+
         let fallback: Vec<String> = GracefulDegradation::provide_fallback_data();
         assert!(fallback.is_empty());
     }

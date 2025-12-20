@@ -1,4 +1,4 @@
-use sqlx::{AnyPool, Row, FromRow};
+use sqlx::{AnyPool, Row};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use anyhow::{Result, Context};
@@ -20,14 +20,14 @@ impl FireflyQueries {
         debug!("Fetching all accounts from database");
 
         let query = r#"
-            SELECT 
+            SELECT
                 id,
                 name,
                 account_type_id,
                 currency_code,
                 current_balance,
                 include_net_worth
-            FROM accounts 
+            FROM accounts
             WHERE deleted_at IS NULL
             ORDER BY name
         "#;
@@ -63,15 +63,15 @@ impl FireflyQueries {
 
         let query = format!(
             r#"
-            SELECT 
+            SELECT
                 id,
                 name,
                 account_type_id,
                 currency_code,
                 current_balance,
                 include_net_worth
-            FROM accounts 
-            WHERE deleted_at IS NULL 
+            FROM accounts
+            WHERE deleted_at IS NULL
             AND id IN ({})
             ORDER BY name
             "#,
@@ -124,7 +124,7 @@ impl FireflyQueries {
 
         let query = format!(
             r#"
-            SELECT 
+            SELECT
                 t.id,
                 t.date,
                 t.amount,
@@ -194,7 +194,7 @@ impl FireflyQueries {
 
         let query = format!(
             r#"
-            SELECT 
+            SELECT
                 account_id,
                 balance
             FROM account_balances

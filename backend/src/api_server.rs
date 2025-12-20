@@ -5,6 +5,7 @@ use axum::{
     routing::{get, post},
     Router,
 };
+use tower_http::services::ServeDir;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -44,7 +45,7 @@ fn parse_account_ids(account_ids_str: &str) -> Result<Vec<i64>, String> {
 pub struct ReportQuery {
     /// Start date for the report (YYYY-MM-DD format)
     pub start_date: Option<String>,
-    /// End date for the report (YYYY-MM-DD format)  
+    /// End date for the report (YYYY-MM-DD format)
     pub end_date: Option<String>,
     /// Comma-separated list of account IDs to include
     pub account_ids: Option<String>,
@@ -122,7 +123,7 @@ impl AppState {
 /// Create CORS layer with environment-appropriate settings
 fn create_cors_layer() -> anyhow::Result<CorsLayer> {
     let cors = CorsLayer::new();
-    
+
     if cfg!(debug_assertions) {
         // Development: Allow localhost origins
         Ok(cors
@@ -145,7 +146,7 @@ fn create_cors_layer() -> anyhow::Result<CorsLayer> {
         // Production: More restrictive CORS
         let allowed_origins = std::env::var("CORS_ALLOWED_ORIGINS")
             .unwrap_or_else(|_| "https://firefly-reporting.example.com".to_string());
-        
+
         let mut cors_layer = cors
             .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS])
             .allow_headers([
@@ -158,7 +159,7 @@ fn create_cors_layer() -> anyhow::Result<CorsLayer> {
             ])
             .allow_credentials(true)
             .max_age(Duration::from_secs(86400)); // 24 hours in production
-        
+
         // Parse and add allowed origins
         for origin in allowed_origins.split(',') {
             let origin = origin.trim();
@@ -166,7 +167,7 @@ fn create_cors_layer() -> anyhow::Result<CorsLayer> {
                 cors_layer = cors_layer.allow_origin(origin.parse::<HeaderValue>()?);
             }
         }
-        
+
         Ok(cors_layer)
     }
 }
@@ -178,25 +179,25 @@ pub async fn create_app() -> anyhow::Result<Router> {
 
     info!("Setting up routes and middleware...");
     let app = Router::new()
-        // Root endpoint
-        .route("/", get(root))
-        
+        // API routes
+        .nest("/api", api_routes())
+
         // Health check endpoints
         .route("/health", get(health_check))
         .route("/health/live", get(liveness_check))
         .route("/health/ready", get(readiness_check))
-        
+
         // Metrics endpoint for Prometheus
         .route("/metrics", get(metrics))
-        
+
         // Additional monitoring endpoints
         .route("/status", get(system_status))
         .route("/version", get(version_info))
         .route("/connections", get(connection_status))
-        
-        // API routes will be added in subsequent tasks
-        .nest("/api", api_routes())
-        
+
+        // Serve static files from frontend/dist
+        .fallback_service(ServeDir::new("frontend/dist").fallback(get(root)))
+
         // Add middleware layers (order matters - applied in reverse order)
         // Security middleware
         .layer(axum::middleware::from_fn(request_size_limit_middleware))
@@ -262,17 +263,19 @@ fn account_routes() -> Router<AppState> {
         .route("/", get(get_accounts))
         .route("/types", get(get_account_types))
         .route("/selection", get(get_account_selection))
-        .route("/selection", axum::routing::post(save_account_selection))
+        .route("/selection", post(save_account_selection))
 }
 
 /// Create configuration routes
 fn config_routes() -> Router<AppState> {
     Router::new()
         .route("/", get(get_config))
-        .route("/", axum::routing::post(update_config))
-        .route("/connection/test", axum::routing::post(test_connection))
+        .route("/", post(update_config))
+        .route("/connection", get(get_config))
+        .route("/connection", post(update_config))
+        .route("/connection/test", post(test_connection))
         .route("/preferences", get(get_user_preferences))
-        .route("/preferences", axum::routing::post(update_user_preferences))
+        .route("/preferences", post(update_user_preferences))
 }
 
 /// Root endpoint handler
@@ -284,7 +287,7 @@ async fn root() -> Json<Value> {
         "api_version": "v1",
         "endpoints": {
             "health": "/health",
-            "liveness": "/health/live", 
+            "liveness": "/health/live",
             "readiness": "/health/ready",
             "metrics": "/metrics",
             "api": "/api"
@@ -316,10 +319,10 @@ async fn readiness_check(State(state): State<AppState>) -> Result<Json<Value>, S
     let cache_check = json!({
         "name": "cache",
         "status": if state.cache_available { "healthy" } else { "not_configured" },
-        "message": if state.cache_available { 
-            "Cache is available and responding" 
-        } else { 
-            "Cache not yet configured - will use in-memory fallback" 
+        "message": if state.cache_available {
+            "Cache is available and responding"
+        } else {
+            "Cache not yet configured - will use in-memory fallback"
         },
         "required": false, // Cache is not required for basic functionality
         "last_check": chrono::Utc::now().to_rfc3339()
@@ -370,7 +373,7 @@ async fn metrics(State(state): State<AppState>) -> impl axum::response::IntoResp
         state.cache_available,
         state.data_source_available,
     );
-    
+
     (
         [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
         metrics_text,
@@ -385,7 +388,7 @@ async fn api_status() -> Json<Value> {
         "available_endpoints": {
             "reports": {
                 "networth": "/api/reports/networth",
-                "income-expenses": "/api/reports/income-expenses", 
+                "income-expenses": "/api/reports/income-expenses",
                 "categories": "/api/reports/categories",
                 "balance-history": "/api/reports/balance-history"
             },
@@ -398,10 +401,10 @@ async fn api_status() -> Json<Value> {
 // Report generation endpoint handlers
 
 /// Get net worth report
-/// 
+///
 /// Query parameters:
 /// - start_date: Start date in YYYY-MM-DD format
-/// - end_date: End date in YYYY-MM-DD format  
+/// - end_date: End date in YYYY-MM-DD format
 /// - account_ids: Comma-separated list of account IDs
 /// - currency: 3-letter currency code (default: USD)
 /// - granularity: Data point granularity (daily, weekly, monthly)
@@ -415,19 +418,19 @@ async fn get_networth_report(
             return Err(StatusCode::BAD_REQUEST);
         }
     }
-    
+
     if let Some(ref end_date) = params.base.end_date {
         if !validate_date_format(end_date) {
             return Err(StatusCode::BAD_REQUEST);
         }
     }
-    
+
     if let Some(ref currency) = params.base.currency {
         if !validate_currency_code(currency) {
             return Err(StatusCode::BAD_REQUEST);
         }
     }
-    
+
     if let Some(ref account_ids_str) = params.base.account_ids {
         if parse_account_ids(account_ids_str).is_err() {
             return Err(StatusCode::BAD_REQUEST);
@@ -460,7 +463,7 @@ async fn get_networth_report(
                     }
                 },
                 {
-                    "date": "2024-02-01", 
+                    "date": "2024-02-01",
                     "value": 10500.00,
                     "account_breakdown": {
                         "1": 5200.00,
@@ -539,7 +542,7 @@ async fn get_categories_report(
 ) -> Result<Json<Value>, StatusCode> {
     Ok(Json(json!({
         "report_type": "categories",
-        "status": "not_implemented", 
+        "status": "not_implemented",
         "message": "Category breakdown report generation will be implemented when data sources are configured",
         "request_parameters": {
             "start_date": params.base.start_date,
@@ -760,7 +763,7 @@ async fn save_account_selection(
     if payload.account_ids.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    
+
     for &id in &payload.account_ids {
         if id <= 0 {
             return Err(StatusCode::BAD_REQUEST);
@@ -784,22 +787,27 @@ async fn get_config(State(_state): State<AppState>) -> Json<Value> {
     Json(json!({
         "status": "not_implemented",
         "message": "Configuration retrieval will be implemented when persistence is configured",
-        "placeholder_data": {
-            "database": {
-                "configured": false,
-                "connection_type": "postgresql"
-            },
-            "api": {
-                "configured": false,
-                "base_url": null
-            },
-            "cache": {
-                "enabled": false,
-                "provider": "redis"
-            },
-            "default_currency": "USD",
-            "default_date_range": "last_30_days"
-        }
+        "database": {
+            "configured": false,
+            "connection_type": "postgresql",
+            "host": "",
+            "port": 5432,
+            "database": "",
+            "username": "",
+            "password": ""
+        },
+        "api": {
+            "configured": false,
+            "base_url": "",
+            "access_token": ""
+        },
+        "preferred_source": "api",
+        "cache": {
+            "enabled": false,
+            "provider": "redis"
+        },
+        "default_currency": "USD",
+        "default_date_range": "last_30_days"
     }))
 }
 
@@ -897,6 +905,27 @@ pub struct ConfigPayload {
     pub api_token: Option<String>,
     pub default_currency: Option<String>,
     pub cache_enabled: Option<bool>,
+    // Add support for nested structures from frontend ConnectionConfig
+    pub database: Option<DatabaseConnectionConfig>,
+    pub api: Option<ApiConnectionConfig>,
+    pub preferred_source: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct DatabaseConnectionConfig {
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub database: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub ssl_mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ApiConnectionConfig {
+    pub base_url: Option<String>,
+    pub access_token: Option<String>,
+    pub timeout: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1030,7 +1059,7 @@ async fn connection_status(State(state): State<AppState>) -> Json<Value> {
             },
             "firefly_api": {
                 "type": "rest_api",
-                "status": "not_configured", 
+                "status": "not_configured",
                 "url": "not_configured",
                 "last_check": chrono::Utc::now().to_rfc3339(),
                 "error": "Firefly III API connection not yet configured"

@@ -20,13 +20,13 @@ pub async fn metrics_middleware(
 ) -> Response {
     let method = request.method().clone();
     let uri = request.uri().clone();
-    
+
     // Increment total requests
     state.metrics.increment_http_requests();
-    
+
     // Process the request
     let response = next.run(request).await;
-    
+
     // Update metrics based on response status
     if response.status().is_success() {
         state.metrics.increment_http_success();
@@ -35,7 +35,7 @@ pub async fn metrics_middleware(
         state.metrics.increment_http_error();
         warn!("HTTP {} {} - {}", method, uri, response.status());
     }
-    
+
     response
 }
 
@@ -45,7 +45,7 @@ pub async fn correlation_id_middleware(
     next: Next,
 ) -> Response {
     use uuid::Uuid;
-    
+
     // Generate or extract correlation ID
     let correlation_id = request
         .headers()
@@ -60,19 +60,19 @@ pub async fn correlation_id_middleware(
             );
             id
         });
-    
+
     // Add to tracing context
     let span = tracing::info_span!("request", correlation_id = %correlation_id);
     let _enter = span.enter();
-    
+
     let mut response = next.run(request).await;
-    
+
     // Add correlation ID to response headers
     response.headers_mut().insert(
         "x-correlation-id",
         correlation_id.parse().unwrap(),
     );
-    
+
     response
 }
 
@@ -82,33 +82,33 @@ pub async fn security_headers_middleware(
     next: Next,
 ) -> Response {
     let mut response = next.run(request).await;
-    
+
     let headers = response.headers_mut();
-    
+
     // Prevent clickjacking attacks
     headers.insert("x-frame-options", "DENY".parse().unwrap());
-    
+
     // Prevent MIME type sniffing
     headers.insert("x-content-type-options", "nosniff".parse().unwrap());
-    
+
     // Enable XSS protection
     headers.insert("x-xss-protection", "1; mode=block".parse().unwrap());
-    
+
     // Control referrer information
     headers.insert("referrer-policy", "strict-origin-when-cross-origin".parse().unwrap());
-    
+
     // Content Security Policy - restrict resource loading
     headers.insert(
         "content-security-policy",
         "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'".parse().unwrap()
     );
-    
+
     // Permissions Policy - restrict browser features
     headers.insert(
         "permissions-policy",
         "geolocation=(), microphone=(), camera=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()".parse().unwrap()
     );
-    
+
     // Strict Transport Security - enforce HTTPS (only in production)
     if !cfg!(debug_assertions) {
         headers.insert(
@@ -116,13 +116,13 @@ pub async fn security_headers_middleware(
             "max-age=31536000; includeSubDomains; preload".parse().unwrap()
         );
     }
-    
+
     // Remove server identification header
     headers.remove("server");
-    
+
     // Add custom security header to indicate security measures are active
     headers.insert("x-security-enabled", "true".parse().unwrap());
-    
+
     response
 }
 
@@ -145,36 +145,36 @@ pub async fn input_validation_middleware(
     next: Next,
 ) -> Result<Response, StatusCode> {
     let uri = request.uri().to_string();
-    let method = request.method().clone();
-    
+    let _method = request.method().clone();
+
     // Check for path traversal attempts
     if PATH_TRAVERSAL_PATTERN.is_match(&uri) {
         warn!("Path traversal attempt detected: {}", uri);
         return Err(StatusCode::BAD_REQUEST);
     }
-    
+
     // Check for SQL injection patterns in query parameters
     if let Some(query) = request.uri().query() {
         if SQL_INJECTION_PATTERN.is_match(query) {
             warn!("Potential SQL injection attempt detected in query: {}", query);
             return Err(StatusCode::BAD_REQUEST);
         }
-        
+
         if XSS_PATTERN.is_match(query) {
             warn!("Potential XSS attempt detected in query: {}", query);
             return Err(StatusCode::BAD_REQUEST);
         }
     }
-    
+
     // Validate request headers
     let headers = request.headers();
     if let Err(status) = validate_headers(headers) {
         return Err(status);
     }
-    
+
     // Process the request
     let response = next.run(request).await;
-    
+
     Ok(response)
 }
 
@@ -183,7 +183,7 @@ fn validate_headers(headers: &HeaderMap) -> Result<(), StatusCode> {
     // Check Content-Type for POST/PUT requests
     if let Some(content_type) = headers.get("content-type") {
         let content_type_str = content_type.to_str().unwrap_or("");
-        
+
         // Reject suspicious content types
         if content_type_str.contains("multipart/form-data") {
             // For now, we don't support file uploads
@@ -191,7 +191,7 @@ fn validate_headers(headers: &HeaderMap) -> Result<(), StatusCode> {
             return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
         }
     }
-    
+
     // Check for excessively long headers (potential DoS)
     for (name, value) in headers.iter() {
         if value.len() > 8192 {
@@ -199,7 +199,7 @@ fn validate_headers(headers: &HeaderMap) -> Result<(), StatusCode> {
             return Err(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
         }
     }
-    
+
     Ok(())
 }
 
@@ -222,34 +222,34 @@ impl MiddlewareRateLimiter {
             window_secs,
         }
     }
-    
+
     pub fn check_rate_limit(&self, client_id: &str) -> bool {
         let mut requests = self.requests.lock().unwrap();
         let now = Instant::now();
         let window = std::time::Duration::from_secs(self.window_secs);
-        
+
         // Get or create request history for this client
         let client_requests = requests.entry(client_id.to_string()).or_insert_with(Vec::new);
-        
+
         // Remove old requests outside the window
         client_requests.retain(|&req_time| now.duration_since(req_time) < window);
-        
+
         // Check if limit exceeded
         if client_requests.len() >= self.max_requests {
             return false;
         }
-        
+
         // Add current request
         client_requests.push(now);
         true
     }
-    
+
     /// Clean up old entries periodically
     pub fn cleanup(&self) {
         let mut requests = self.requests.lock().unwrap();
         let now = Instant::now();
         let window = std::time::Duration::from_secs(self.window_secs);
-        
+
         requests.retain(|_, times| {
             times.retain(|&req_time| now.duration_since(req_time) < window);
             !times.is_empty()
@@ -265,13 +265,13 @@ pub async fn rate_limit_middleware(
 ) -> Result<Response, StatusCode> {
     // Extract client identifier (IP address or session ID)
     let client_id = extract_client_id(&request);
-    
+
     // Check rate limit
     if !limiter.check_rate_limit(&client_id) {
         warn!("Rate limit exceeded for client: {}", client_id);
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
-    
+
     Ok(next.run(request).await)
 }
 
@@ -285,14 +285,14 @@ fn extract_client_id(request: &Request) -> String {
             }
         }
     }
-    
+
     // Try X-Real-IP header
     if let Some(real_ip) = request.headers().get("x-real-ip") {
         if let Ok(ip_str) = real_ip.to_str() {
             return ip_str.to_string();
         }
     }
-    
+
     // Fallback to connection info (not available in this context, use placeholder)
     "unknown".to_string()
 }
@@ -307,7 +307,7 @@ pub async fn request_size_limit_middleware(
         if let Ok(length_str) = content_length.to_str() {
             if let Ok(length) = length_str.parse::<usize>() {
                 const MAX_BODY_SIZE: usize = 10 * 1024 * 1024; // 10MB
-                
+
                 if length > MAX_BODY_SIZE {
                     warn!("Request body too large: {} bytes", length);
                     return Err(StatusCode::PAYLOAD_TOO_LARGE);
@@ -315,7 +315,7 @@ pub async fn request_size_limit_middleware(
             }
         }
     }
-    
+
     Ok(next.run(request).await)
 }
 
