@@ -107,27 +107,39 @@ impl DataSource for ApiDataSource {
             date
         );
 
-        // For API-based balance fetching, we need to get current account information
-        // and potentially calculate historical balances from transactions
-        // This is a simplified implementation - in practice, you might need to:
-        // 1. Fetch current balances from accounts
-        // 2. Fetch transactions from the date to now
-        // 3. Calculate the balance at the specific date
+        // Fetch all accounts to get their initial information
+        let accounts = self.client.get_accounts_by_ids(account_ids).await
+            .context("Failed to fetch accounts for balance calculation")?;
+
+        // For API-based implementation, we'll use a more conservative approach:
+        // 1. Fetch current balances for all accounts
+        // 2. If the requested date is today or in the future, return current balances
+        // 3. If the requested date is in the past, we can't calculate accurate historical balances
+        //    without fetching transactions, so we'll use a fallback approach
 
         let accounts = self.client.get_accounts_by_ids(account_ids).await
             .context("Failed to fetch accounts for balance calculation")?;
 
         let mut balances = Vec::new();
+
+        // Get today's date for comparison
+        let today = chrono::Utc::now().date_naive();
+
         for account in accounts {
             if account_ids.contains(&account.id) {
-                // For now, return current balance as approximation
-                // In a real implementation, you'd calculate historical balance
-                balances.push((account.id, account.current_balance));
-
-                warn!(
-                    "Using current balance as approximation for historical balance of {} at {} for account {}",
-                    account.current_balance, date, account.id
-                );
+                // If the requested date is today or in the future, return current balance
+                if date >= today {
+                    balances.push((account.id, account.current_balance));
+                } else {
+                    // For past dates, we don't have a reliable way to calculate historical balances
+                    // without fetching all transactions (which would be inefficient)
+                    // So we'll warn and return the current balance as approximation
+                    warn!(
+                        "Cannot calculate accurate historical balance for account {} at date {}. Returning current balance as approximation.",
+                        account.id, date
+                    );
+                    balances.push((account.id, account.current_balance));
+                }
             }
         }
 
