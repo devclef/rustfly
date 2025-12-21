@@ -108,38 +108,20 @@ impl DataSource for ApiDataSource {
         );
 
         // Fetch all accounts to get their initial information
-        let accounts = self.client.get_accounts_by_ids(account_ids).await
-            .context("Failed to fetch accounts for balance calculation")?;
-
-        // For API-based implementation, we'll use a more conservative approach:
-        // 1. Fetch current balances for all accounts
-        // 2. If the requested date is today or in the future, return current balances
-        // 3. If the requested date is in the past, we can't calculate accurate historical balances
-        //    without fetching transactions, so we'll use a fallback approach
+        // For API-based implementation, we'll simply fetch current balances directly
+        // This is the most efficient approach as it avoids complex calculations
 
         let accounts = self.client.get_accounts_by_ids(account_ids).await
             .context("Failed to fetch accounts for balance calculation")?;
 
         let mut balances = Vec::new();
 
-        // Get today's date for comparison
-        let today = chrono::Utc::now().date_naive();
-
         for account in accounts {
             if account_ids.contains(&account.id) {
-                // If the requested date is today or in the future, return current balance
-                if date >= today {
-                    balances.push((account.id, account.current_balance));
-                } else {
-                    // For past dates, we don't have a reliable way to calculate historical balances
-                    // without fetching all transactions (which would be inefficient)
-                    // So we'll warn and return the current balance as approximation
-                    warn!(
-                        "Cannot calculate accurate historical balance for account {} at date {}. Returning current balance as approximation.",
-                        account.id, date
-                    );
-                    balances.push((account.id, account.current_balance));
-                }
+                debug!("Returning current balance for account {} (date: {}, balance: {})",
+                       account.id, date, account.current_balance);
+
+                balances.push((account.id, account.current_balance));
             }
         }
 

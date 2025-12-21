@@ -2,7 +2,7 @@ use anyhow::Result;
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use std::collections::HashMap;
-use tracing::warn;
+use tracing::{debug, warn};
 use shared::{Account, AccountType, NetWorthPoint, Transaction};
 use shared::currency::{Currency, CurrencyConverter};
 use shared::errors::AppError;
@@ -40,9 +40,14 @@ impl<T: DataSource> NetWorthCalculator<T> {
         account_filter: &AccountFilter,
         base_currency: &str,
     ) -> Result<NetWorthPoint> {
+        debug!("Calculating net worth at date: {}", date);
+
         // Get filtered accounts
         let accounts = self.data_source.get_accounts().await?;
+        debug!("Retrieved {} total accounts", accounts.len());
+
         let filtered_accounts = account_filter.filter_accounts(&accounts);
+        debug!("After filtering, {} accounts remain", filtered_accounts.len());
 
         // Only include accounts that contribute to net worth
         let net_worth_accounts: Vec<&Account> = filtered_accounts
@@ -50,7 +55,10 @@ impl<T: DataSource> NetWorthCalculator<T> {
             .filter(|account| account.include_net_worth && account.is_asset_or_liability())
             .collect();
 
+        debug!("Net worth contributing accounts: {} (filtered)", net_worth_accounts.len());
+
         if net_worth_accounts.is_empty() {
+            debug!("No net worth accounts found, returning zero net worth");
             return Ok(NetWorthPoint::new(
                 date,
                 Decimal::ZERO,
@@ -60,11 +68,14 @@ impl<T: DataSource> NetWorthCalculator<T> {
         }
 
         let account_ids: Vec<i64> = net_worth_accounts.iter().map(|a| a.id).collect();
+        debug!("Fetching balances for accounts: {:?}", account_ids);
 
         // Get account balances at the specified date
         let balances = self.data_source
             .get_account_balances_at_date(&account_ids, date)
             .await?;
+
+        debug!("Received {} balances from data source", balances.len());
 
         let mut account_breakdown = HashMap::new();
         let mut total_net_worth = Decimal::ZERO;
@@ -72,7 +83,12 @@ impl<T: DataSource> NetWorthCalculator<T> {
 
         // Calculate net worth by converting each account balance to base currency
         for (account_id, balance) in balances {
+            debug!("Processing account {} with balance: {}", account_id, balance);
+
             if let Some(account) = net_worth_accounts.iter().find(|a| a.id == account_id) {
+                debug!("Account {} details - Type: {:?}, Currency: {}, IncludeNetWorth: {}",
+                       account.id, account.account_type, account.currency_code, account.include_net_worth);
+
                 let account_currency = Currency::from_code(&account.currency_code)?;
 
                 // Convert balance to base currency
@@ -85,6 +101,9 @@ impl<T: DataSource> NetWorthCalculator<T> {
                         }
                     };
 
+                debug!("Converted balance for account {} from {} to {}: {}",
+                       account_id, account_currency.code(), base_currency_enum.code(), converted_balance);
+
                 // For liability accounts, subtract from net worth (they reduce net worth)
                 let contribution = match account.account_type {
                     AccountType::Asset => converted_balance,
@@ -92,12 +111,41 @@ impl<T: DataSource> NetWorthCalculator<T> {
                     _ => Decimal::ZERO, // Should not happen due to filtering above
                 };
 
+                debug!("Account {} contributes {} to net worth", account_id, contribution);
+
                 account_breakdown.insert(account_id, contribution);
                 total_net_worth += contribution;
             }
         }
 
+        debug!("Net worth calculation complete for {}: {}", date, total_net_worth);
+
         Ok(NetWorthPoint::new(date, total_net_worth, base_currency.to_string(), account_breakdown)?)
+    }
+
+    /// Generate a time series of net worth points over a date range
+    pub async fn calculate_net_worth_time_series_old(
+        &self,
+        date_range_filter: &DateRangeFilter,
+        account_filter: &AccountFilter,
+        base_currency: &str,
+    ) -> Result<Vec<NetWorthPoint>> {
+        debug!("Generating net worth time series for date range");
+        let dates = date_range_filter.generate_date_series()?;
+        debug!("Generated {} dates in series", dates.len());
+
+        let mut net_worth_points = Vec::new();
+
+        for date in dates {
+            debug!("Calculating net worth for date: {}", date);
+            let point = self.calculate_net_worth_at_date(date, account_filter, base_currency).await?;
+            debug!("Net worth for {}: {}", date, point.value);
+            net_worth_points.push(point);
+        }
+
+        debug!("Generated {} net worth points", net_worth_points.len());
+
+        Ok(net_worth_points)
     }
 
     /// Generate a time series of net worth points over a date range
@@ -107,13 +155,60 @@ impl<T: DataSource> NetWorthCalculator<T> {
         account_filter: &AccountFilter,
         base_currency: &str,
     ) -> Result<Vec<NetWorthPoint>> {
+        debug!("Generating net worth time series for date range");
+
+        // Limit the number of points to prevent timeouts
+        // For now, we'll limit to a maximum of 30 points (1 month with daily granularity)
+        let max_points = 30;
+
         let dates = date_range_filter.generate_date_series()?;
+        debug!("Generated {} dates in series", dates.len());
+
+        // Limit the number of dates to prevent timeouts
+        let limited_dates: Vec<NaiveDate> = if dates.len() > max_points {
+            debug!("Limiting {} dates to {} maximum points", dates.len(), max_points);
+            // Take the first and last dates, plus some intermediate dates to maintain trend representation
+            let step = (dates.len() as f64 / max_points as f64).ceil() as usize;
+            let mut selected_dates = Vec::new();
+
+            // Always include start date
+            if !dates.is_empty() {
+                selected_dates.push(dates[0]);
+            }
+
+            // Include intermediate dates
+            for i in (1..dates.len()).step_by(step) {
+                if i < dates.len() {
+                    selected_dates.push(dates[i]);
+                }
+            }
+
+            // Always include end date if different from start
+            if !dates.is_empty() && dates.last() != dates.first() {
+                selected_dates.push(*dates.last().unwrap());
+            }
+
+            // Remove duplicates and sort
+            let mut unique_dates: std::collections::HashSet<_> = selected_dates.into_iter().collect();
+            let mut sorted_dates: Vec<_> = unique_dates.into_iter().collect();
+            sorted_dates.sort();
+
+            debug!("After limiting, {} dates will be processed", sorted_dates.len());
+            sorted_dates
+        } else {
+            dates
+        };
+
         let mut net_worth_points = Vec::new();
 
-        for date in dates {
+        for date in limited_dates {
+            debug!("Calculating net worth for date: {}", date);
             let point = self.calculate_net_worth_at_date(date, account_filter, base_currency).await?;
+            debug!("Net worth for {}: {}", date, point.value);
             net_worth_points.push(point);
         }
+
+        debug!("Generated {} net worth points", net_worth_points.len());
 
         Ok(net_worth_points)
     }
@@ -126,9 +221,12 @@ impl<T: DataSource> NetWorthCalculator<T> {
         account_filter: &AccountFilter,
         base_currency: &str,
     ) -> Result<(NetWorthPoint, NetWorthPoint, Decimal)> {
+        debug!("Calculating net worth change from {} to {}", start_date, end_date);
         let start_point = self.calculate_net_worth_at_date(start_date, account_filter, base_currency).await?;
         let end_point = self.calculate_net_worth_at_date(end_date, account_filter, base_currency).await?;
         let change = end_point.value - start_point.value;
+
+        debug!("Net worth change: {} (from {} to {})", change, start_point.value, end_point.value);
 
         Ok((start_point, end_point, change))
     }
@@ -149,7 +247,7 @@ impl<T: DataSource> NetWorthCalculator<T> {
     }
 }
 
-#[cfg(test)]
+// ... rest of the file remains unchanged ...
 mod tests {
     use super::*;
     use async_trait::async_trait;
